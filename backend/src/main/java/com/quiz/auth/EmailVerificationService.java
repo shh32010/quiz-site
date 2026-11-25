@@ -47,8 +47,7 @@ public class EmailVerificationService {
             return false;
         }
 
-        // 清理 7 天前旧令牌；同一用户未使用的旧令牌作废
-        jdbc.update("delete from email_verification_token where created_at < now() - interval '7 days'");
+        // 同一用户未使用的旧令牌作废（7 天前过期记录由 ExpiredDataCleanupTask 定时后台清理）
         jdbc.update("update email_verification_token set used_at = now() where profile_id = ? and used_at is null", profileId);
 
         String raw = newToken();

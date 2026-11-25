@@ -1,49 +1,47 @@
+import { buildUserMarksFromPayload, type UserMarksPayload, type WrongMarkEntry } from '~/utils/wrong'
+
+export type WrongMark = WrongMarkEntry
+
 /**
- * 登录用户的错题与收藏标记缓存（零后端改动的轻量交叉索引）：
+ * 登录用户的错题与收藏标记缓存（对接 /api/practice/marks 全量轻量接口，无 300 题截断）：
  * 供章节题目列表等页面标注「错 N 次」「★ 已收藏」并支持页内过滤。
  */
-export interface WrongMark {
-  wrongCount: number
-  resolved: boolean
-}
-
 export function useUserMarks() {
   const api = useApi()
   const wrongMap = useState<Record<number, WrongMark>>('user_wrong_marks', () => ({}))
   const favMap = useState<Record<number, boolean>>('user_fav_marks', () => ({}))
   const loadedAt = useState<number>('user_marks_loaded_at', () => 0)
+  const reqSeq = useState<number>('user_marks_req_seq', () => 0)
+
+  /** 登出、切换账号或清空做题进度时立即清空内存态并作废在途请求，防止跨账号回写脏数据 */
+  function clearMarks() {
+    reqSeq.value += 1
+    wrongMap.value = {}
+    favMap.value = {}
+    loadedAt.value = 0
+  }
+
+  /** 答题入错题本或增删收藏后标记缓存过期并作废旧在途请求，下次进入章节页立即拉取最新角标 */
+  function invalidateMarks() {
+    reqSeq.value += 1
+    loadedAt.value = 0
+  }
 
   async function refreshMarks(force = false) {
     if (typeof window === 'undefined' || !api.hasToken()) {
-      wrongMap.value = {}
-      favMap.value = {}
-      loadedAt.value = 0
+      clearMarks()
       return
     }
     // 30 秒内复用缓存，避免章节翻页时重复请求
-    if (!force && Date.now() - loadedAt.value < 30_000) return
+    if (!force && loadedAt.value > 0 && Date.now() - loadedAt.value < 30_000) return
+    const seq = ++reqSeq.value
     try {
-      const [w, f] = await Promise.all([
-        api.get<{ rows?: any[] }>('/api/wrong').catch(() => ({ rows: [] })),
-        api.get<{ rows?: any[] }>('/api/favorites').catch(() => ({ rows: [] })),
-      ])
-      const wm: Record<number, WrongMark> = {}
-      for (const row of w.rows ?? []) {
-        const qid = Number(row.questionId)
-        if (qid) {
-          wm[qid] = {
-            wrongCount: Number(row.wrongCount ?? 1),
-            resolved: Boolean(row.resolved),
-          }
-        }
-      }
-      const fm: Record<number, boolean> = {}
-      for (const row of f.rows ?? []) {
-        const qid = Number(row.questionId)
-        if (qid) fm[qid] = true
-      }
-      wrongMap.value = wm
-      favMap.value = fm
+      const payload = await api.get<UserMarksPayload>('/api/practice/marks')
+      // 若等待响应期间发生了登出、切号或标记失效，丢弃过期的在途响应
+      if (seq !== reqSeq.value || !api.hasToken()) return
+      const mapped = buildUserMarksFromPayload(payload)
+      wrongMap.value = mapped.wrongMap
+      favMap.value = mapped.favMap
       loadedAt.value = Date.now()
     } catch {
       /* 标记加载失败不阻塞题目列表浏览 */
@@ -54,5 +52,7 @@ export function useUserMarks() {
     wrongMap,
     favMap,
     refreshMarks,
+    clearMarks,
+    invalidateMarks,
   }
 }

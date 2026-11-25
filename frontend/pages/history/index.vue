@@ -62,6 +62,7 @@ async function clearHistory() {
   clearing.value = true
   try {
     await api.del('/api/practice/history')
+    useUserMarks().clearMarks()
     rows.value = []
     total.value = 0
     totalAll.value = 0

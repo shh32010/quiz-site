@@ -97,9 +97,6 @@ public class PasswordResetController {
             return Map.of("ok", true);
         }
 
-        // 顺手清理 7 天前的旧令牌
-        jdbc.update("delete from password_reset_token where created_at < now() - interval '7 days'");
-
         // 只有完成归属验证的邮箱才自动发重置链接；SMTP 发信走异步执行，抹平响应时序差异
         if (mail.enabled()) {
             String raw = newToken();

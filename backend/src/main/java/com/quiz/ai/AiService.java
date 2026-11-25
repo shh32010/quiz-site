@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -21,13 +22,16 @@ import java.time.ZoneId;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * AI 答疑：单题讲解 / 引导式思考 / 变式题 / 错题周报。
- * - 提示词只含题干+选项+官方解析，**不含用户答案**（单题缓存键只有 题目+模式，不串户）
- * - 命中缓存不调模型、不占配额
- * - 每日配额由数据库 ai_quota_take 控制；外部 HTTP 调用放在事务外，避免长耗时占满数据库连接池
+ * - explain 与 variant 强制校验用户已作答或已在错题本中，防止未作答套取标准答案与官方解析
+ * - guide（引导式思考）允许未作答调用，缓存键使用 guide_v2，且 Prompt 仅含题干与选项（不含官方解析与答案）
+ * - 命中缓存不调模型、不占 50 次生成配额，但对普通用户施加每日 200 道不同题的防爬读取上限
+ * - 外部 HTTP 调用放在事务外，避免长耗时占满数据库连接池
  */
 @Service
 public class AiService {
@@ -35,6 +39,23 @@ public class AiService {
     private static final Logger log = LoggerFactory.getLogger(AiService.class);
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final Duration WEEKLY_CACHE_TTL = Duration.ofHours(6);
+    private static final Duration READ_QUOTA_TTL = Duration.ofHours(25);
+    private static final int DAILY_READ_DISTINCT_LIMIT = 200;
+    private static final int LOCAL_FALLBACK_MAX_KEYS = 5_000;
+
+    private static final DefaultRedisScript<Long> ACQUIRE_READ_SCRIPT;
+
+    static {
+        ACQUIRE_READ_SCRIPT = new DefaultRedisScript<>();
+        ACQUIRE_READ_SCRIPT.setResultType(Long.class);
+        ACQUIRE_READ_SCRIPT.setScriptText("""
+                if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then return 1 end
+                if redis.call('SCARD', KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
+                redis.call('SADD', KEYS[1], ARGV[1])
+                redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+                return 1
+                """);
+    }
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
@@ -43,6 +64,10 @@ public class AiService {
     private final RestClient client;
     private final String apiKey;
     private final String model;
+
+    private final ConcurrentHashMap<String, Set<Integer>> localReadFallback = new ConcurrentHashMap<>();
+    private final Object localReadLock = new Object();
+    private volatile String localReadDay = "";
 
     public AiService(JdbcTemplate jdbc,
                      TransactionTemplate tx,
@@ -75,49 +100,77 @@ public class AiService {
             """;
     private static final String SYS_GUIDE = """
             你是江苏专转本（计算机专业大类）的引导式答疑老师。
-            只给思路与提示，**不要直接给出答案**，用提问引导学生自己推出来。
+            仅根据题干与选项提示考查的知识点与排查思路，**严禁直接说出正确选项字母、判断对错或填空标准答案**，用简短提问引导学生自己推导。
             """;
 
     public Map<String, Object> explain(UUID uid, int questionId, String mode) {
-        String m = "guide".equals(mode) ? "guide" : "explain";
+        boolean isGuide = "guide".equals(mode);
+        // 引导模式使用独立缓存键 guide_v2，隔离早期曾传入官方解析的历史 guide 缓存
+        String cacheMode = isGuide ? "guide_v2" : "explain";
+        String role = queryUserRole(uid);
 
-        // 1) 缓存命中直接返回（无事务、不占配额）
-        List<Map<String, Object>> hit = jdbc.queryForList(
-                "select answer_md, model from ai_explain_cache where question_id = ? and mode = ?",
-                questionId, m);
+        if (!isGuide) {
+            requireAnsweredOrWrong(uid, questionId, role, "请先作答本题后再查看 AI 讲解");
+        }
+        enforceDailyReadLimit(uid, questionId, role);
+
+        // 1) 缓存命中直接返回（关联校验题目未软删且 review_status='ok'，无事务、不占 50 次生成配额）
+        List<Map<String, Object>> hit = jdbc.queryForList("""
+                select c.answer_md, c.model
+                  from ai_explain_cache c
+                  join t_question q on q.id = c.question_id
+                 where c.question_id = ? and c.mode = ?
+                   and not q.deleted and q.review_status = 'ok'
+                """, questionId, cacheMode);
         if (!hit.isEmpty()) {
-            return Map.of("content", hit.get(0).get("answer_md"), "cached", true,
-                    "model", hit.get(0).get("model"));
+            Object cachedContent = hit.getFirst().get("answer_md");
+            Object cachedModel = hit.getFirst().get("model");
+            return Map.of(
+                    "content", cachedContent == null ? "" : cachedContent,
+                    "cached", true,
+                    "model", cachedModel == null ? model : cachedModel
+            );
         }
 
         if (apiKey == null || apiKey.isBlank()) {
             throw new IllegalStateException("AI 答疑未配置密钥");
         }
 
-        // 2) 短事务：查题 + 扣减配额，立即释放数据库连接
+        // 2) 短事务：查可练题 + 扣减生成配额，立即释放数据库连接
         String userPrompt = tx.execute(status -> {
-            List<Map<String, Object>> rows = jdbc.queryForList("""
-                    select stem, option_json, analysis from t_question where id = ? and not deleted
-                    """, questionId);
+            List<Map<String, Object>> rows = isGuide
+                    ? jdbc.queryForList("""
+                            select stem, option_json
+                              from t_question
+                             where id = ? and not deleted and review_status = 'ok'
+                            """, questionId)
+                    : jdbc.queryForList("""
+                            select stem, option_json, analysis
+                              from t_question
+                             where id = ? and not deleted and review_status = 'ok'
+                            """, questionId);
             if (rows.isEmpty()) {
                 throw new IllegalArgumentException("题目不存在或已下架");
             }
             takeQuotaInTx(uid);
             Map<String, Object> q = rows.getFirst();
-            return "题干：\n" + q.get("stem")
-                    + "\n\n选项：\n" + (q.get("option_json") == null ? "（无）" : q.get("option_json"))
-                    + "\n\n官方解析：\n" + (q.get("analysis") == null ? "（无）" : q.get("analysis"));
+            String base = "题干：\n" + q.get("stem")
+                    + "\n\n选项：\n" + (q.get("option_json") == null ? "（无）" : q.get("option_json"));
+            if (isGuide) {
+                return base;
+            }
+            return base + "\n\n官方解析：\n" + (q.get("analysis") == null ? "（无）" : q.get("analysis"));
         });
 
         // 3) 事务外调用外部模型（最长 60s），不占用数据库连接池
-        String content = callModel("guide".equals(m) ? SYS_GUIDE : SYS_EXPLAIN, userPrompt);
+        String content = callModel(isGuide ? SYS_GUIDE : SYS_EXPLAIN, userPrompt);
 
         // 4) 单条自动提交写缓存
         jdbc.update("""
                 insert into ai_explain_cache (question_id, mode, answer_md, model)
                 values (?,?,?,?)
                 on conflict (question_id, mode) do update set answer_md = excluded.answer_md, model = excluded.model
-                """, questionId, m, content, model);
+                """, questionId, cacheMode, content, model);
 
         return Map.of("content", content, "cached", false, "model", model);
     }
@@ -130,10 +183,19 @@ public class AiService {
             判断题 options 留空、answer 用「对」或「错」；填空题 options 留空、answer 填答案文本。
             """;
 
-    /** 举一反三：生成同考点变式题（按题目缓存，外部模型调用在事务外） */
+    /** 举一反三：生成同考点变式题（需已作答，按题目缓存，外部模型调用在事务外） */
     public Map<String, Object> variant(UUID uid, int questionId) {
-        List<Map<String, Object>> hit = jdbc.queryForList(
-                "select answer_md from ai_explain_cache where question_id = ? and mode = 'variant'", questionId);
+        String role = queryUserRole(uid);
+        requireAnsweredOrWrong(uid, questionId, role, "请先作答本题后再生成变式题");
+        enforceDailyReadLimit(uid, questionId, role);
+
+        List<Map<String, Object>> hit = jdbc.queryForList("""
+                select c.answer_md
+                  from ai_explain_cache c
+                  join t_question q on q.id = c.question_id
+                 where c.question_id = ? and c.mode = 'variant'
+                   and not q.deleted and q.review_status = 'ok'
+                """, questionId);
         if (!hit.isEmpty()) {
             return Map.of("content", hit.get(0).get("answer_md"), "cached", true);
         }
@@ -142,9 +204,11 @@ public class AiService {
         }
 
         String userPrompt = tx.execute(status -> {
-            List<Map<String, Object>> rows = jdbc.queryForList(
-                    "select stem, option_json, analysis, correct from t_question where id = ? and not deleted",
-                    questionId);
+            List<Map<String, Object>> rows = jdbc.queryForList("""
+                    select stem, option_json, analysis, correct
+                      from t_question
+                     where id = ? and not deleted and review_status = 'ok'
+                    """, questionId);
             if (rows.isEmpty()) {
                 throw new IllegalArgumentException("题目不存在或已下架");
             }
@@ -164,6 +228,80 @@ public class AiService {
         return Map.of("content", content, "cached", false);
     }
 
+    private String queryUserRole(UUID uid) {
+        if (uid == null) {
+            throw new IllegalStateException("未登录");
+        }
+        List<Map<String, Object>> rows = jdbc.queryForList("select role from profiles where id = ?", uid);
+        Object role = rows.isEmpty() ? null : rows.getFirst().get("role");
+        return role == null ? "user" : role.toString();
+    }
+
+    /** 校验用户已在正式会话作答过该题或该题已在用户错题本中（管理员豁免） */
+    private void requireAnsweredOrWrong(UUID uid, int questionId, String role, String message) {
+        if ("admin".equals(role)) {
+            return;
+        }
+        Boolean answered = jdbc.queryForObject("""
+                select exists (
+                  select 1 from practice_answer where user_id = ? and question_id = ? and deleted_at is null
+                  union all
+                  select 1 from wrong_question where user_id = ? and question_id = ? and deleted_at is null
+                )
+                """, Boolean.class, uid, questionId, uid, questionId);
+        if (!Boolean.TRUE.equals(answered)) {
+            throw new IllegalStateException(message);
+        }
+    }
+
+    /** 每日 AI 内容去重阅读防爬上限（200 题/天，不扣生成次数，防止批量抓取缓存表） */
+    private void enforceDailyReadLimit(UUID uid, int questionId, String role) {
+        if ("admin".equals(role) || "unlimited".equals(role)) {
+            return;
+        }
+        String day = LocalDate.now(SHANGHAI).toString().replace("-", "");
+        String key = "quiz:ai:read:" + uid + ":" + day;
+        if (!tryAcquireReadSlot(key, day, questionId)) {
+            throw new IllegalStateException("今日 AI 答疑查看题数已达 200 题上限，明天再来");
+        }
+    }
+
+    private boolean tryAcquireReadSlot(String key, String day, int questionId) {
+        if (redis != null) {
+            try {
+                Long ok = redis.execute(
+                        ACQUIRE_READ_SCRIPT,
+                        List.of(key),
+                        String.valueOf(questionId),
+                        String.valueOf(DAILY_READ_DISTINCT_LIMIT),
+                        String.valueOf(READ_QUOTA_TTL.toSeconds())
+                );
+                return Long.valueOf(1L).equals(ok);
+            } catch (Exception e) {
+                log.warn("Redis AI 阅读限流异常，降级为本地内存限流: {}", e.getMessage());
+            }
+        }
+        if (!day.equals(localReadDay) || localReadFallback.size() > LOCAL_FALLBACK_MAX_KEYS) {
+            synchronized (localReadLock) {
+                if (!day.equals(localReadDay) || localReadFallback.size() > LOCAL_FALLBACK_MAX_KEYS) {
+                    localReadFallback.clear();
+                    localReadDay = day;
+                }
+            }
+        }
+        Set<Integer> seen = localReadFallback.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet());
+        synchronized (seen) {
+            if (seen.contains(questionId)) {
+                return true;
+            }
+            if (seen.size() >= DAILY_READ_DISTINCT_LIMIT) {
+                return false;
+            }
+            seen.add(questionId);
+            return true;
+        }
+    }
+
     private static final String SYS_WEEKLY = """
             你是江苏专转本（计算机专业大类）的学习顾问。
             根据学生最近 7 天的错题清单，用简明中文输出：
@@ -177,7 +315,7 @@ public class AiService {
         List<Map<String, Object>> wrongs = jdbc.queryForList("""
                 select w.wrong_count as "wrongCount", left(q.stem, 60) as "stem",
                        coalesce(q.cat_l1, '') as "catL1", coalesce(q.cat_l3, '') as "catL3"
-                  from wrong_question w join t_question q on q.id = w.question_id
+                  from wrong_question w join t_question q on q.id = w.question_id and not q.deleted
                  where w.user_id = ? and w.deleted_at is null and w.last_wrong_at > now() - interval '7 days'
                  order by w.wrong_count desc limit 40
                 """, uid);
@@ -194,7 +332,6 @@ public class AiService {
         String prompt = sb.toString();
         String cacheKey = weeklyCacheKey(uid, prompt);
 
-        // 1) 命中同日同错题集缓存直接返回，不扣配额
         String cached = readWeeklyCache(cacheKey);
         if (cached != null && !cached.isBlank()) {
             return Map.of("content", cached, "count", wrongs.size(), "cached", true);
@@ -204,7 +341,6 @@ public class AiService {
             throw new IllegalStateException("AI 未配置密钥");
         }
 
-        // 2) 短事务扣减每日 AI 配额，随后在事务外调用模型
         tx.execute(status -> {
             takeQuotaInTx(uid);
             return null;
@@ -280,7 +416,6 @@ public class AiService {
         } catch (IllegalStateException e) {
             throw e;
         } catch (Exception e) {
-            // 只记录服务端日志，避免把上游地址、响应体等内部信息透传给前端
             log.warn("AI 模型调用失败: {}", e.getMessage());
             throw new IllegalStateException("AI 服务暂时不可用，请稍后重试");
         }

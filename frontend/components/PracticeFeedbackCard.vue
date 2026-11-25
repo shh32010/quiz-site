@@ -90,14 +90,14 @@ const emit = defineEmits<{
 
       <!-- 操作条 -->
       <div class="flex flex-wrap items-center gap-2">
-        <button type="button"
-                class="inline-flex min-h-9 items-center rounded-full border border-brand/25 bg-brand-soft px-3 text-xs font-medium text-brand-on-soft transition hover:border-brand"
+        <button type="button" :disabled="ai.loading"
+                class="inline-flex min-h-9 items-center rounded-full border border-brand/25 bg-brand-soft px-3 text-xs font-medium text-brand-on-soft transition hover:border-brand disabled:cursor-not-allowed disabled:opacity-50"
                 @click="emit('askAi', false)">✦ AI 讲解</button>
-        <button type="button"
-                class="inline-flex min-h-9 items-center rounded-full border border-line-subtle bg-surface-card px-3 text-xs font-medium text-fg-secondary transition hover:border-brand hover:text-brand"
+        <button type="button" :disabled="ai.loading"
+                class="inline-flex min-h-9 items-center rounded-full border border-line-subtle bg-surface-card px-3 text-xs font-medium text-fg-secondary transition hover:border-brand hover:text-brand disabled:cursor-not-allowed disabled:opacity-50"
                 @click="emit('askAi', true)">引导思考</button>
-        <button type="button"
-                class="inline-flex min-h-9 items-center rounded-full border border-line-subtle bg-surface-card px-3 text-xs font-medium text-fg-secondary transition hover:border-brand hover:text-brand"
+        <button type="button" :disabled="variant.loading"
+                class="inline-flex min-h-9 items-center rounded-full border border-line-subtle bg-surface-card px-3 text-xs font-medium text-fg-secondary transition hover:border-brand hover:text-brand disabled:cursor-not-allowed disabled:opacity-50"
                 @click="emit('askVariant')">举一反三</button>
         <button type="button"
                 class="inline-flex min-h-9 items-center rounded-full border border-line-subtle bg-surface-card px-3 text-xs font-medium text-fg-secondary transition hover:border-brand hover:text-brand"

@@ -9,6 +9,8 @@ export function useAuth() {
   const loggedIn = useState<boolean>('logged_in', () => false)
   const initialized = useState<boolean>('auth_initialized', () => false)
   const expiredNoticeAt = useState<number>('auth_expired_notice_at', () => 0)
+  // 每次保存/清除凭证递增序号，确保已登录状态下切换其他账号也能触发顶栏重新拉取 /api/auth/me
+  const authSeq = useState<number>('auth_seq', () => 0)
 
   /** 从 localStorage 同步登录态（仅客户端） */
   function sync() {
@@ -22,8 +24,9 @@ export function useAuth() {
     sync()
   }
 
-  /** 切换账号或登出时清理本地阅读进度缓存，防止共用设备账号间串数据 */
+  /** 切换账号或登出时清理本地阅读进度缓存与内存标记缓存，防止共用设备账号间串数据 */
   function clearUserLocalCache() {
+    useUserMarks().clearMarks()
     if (typeof localStorage === 'undefined') return
     try {
       localStorage.removeItem('quiz_learned')
@@ -37,6 +40,7 @@ export function useAuth() {
     api.setToken(token)
     loggedIn.value = true
     initialized.value = true
+    authSeq.value += 1
   }
 
   function clear() {
@@ -44,6 +48,7 @@ export function useAuth() {
     clearUserLocalCache()
     loggedIn.value = false
     initialized.value = true
+    authSeq.value += 1
   }
 
   function logout() {
@@ -56,6 +61,7 @@ export function useAuth() {
     clearUserLocalCache()
     loggedIn.value = false
     initialized.value = true
+    authSeq.value += 1
     if (import.meta.server || route.path === '/login') return
     // 多个并发请求会同时 401，2 秒内只提示一次
     if (Date.now() - expiredNoticeAt.value > 2000) {
@@ -79,6 +85,7 @@ export function useAuth() {
   return {
     loggedIn,
     initialized,
+    authSeq,
     init,
     sync,
     saveToken,

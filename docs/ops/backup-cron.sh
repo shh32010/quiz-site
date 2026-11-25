@@ -1,31 +1,48 @@
 #!/bin/bash
-# 本地 PostgreSQL 备份：每日全库 + 保留 14 天
+# 本地 PostgreSQL 备份：每日全库原子导出 + 归档目录校验 + 保留 14 天
 # 每周日额外备份题目图片 + 保留 4 周
-set -u
+set -uo pipefail
+
 DIR=/opt/quiz-backups
-mkdir -p $DIR
-chown postgres:postgres $DIR 2>/dev/null
-chmod 700 $DIR 2>/dev/null
+mkdir -p "$DIR"
+chown postgres:postgres "$DIR" 2>/dev/null || true
+chmod 700 "$DIR" 2>/dev/null || true
+
 LOG=/var/log/quiz-backup.log
 TS=$(date +%Y%m%d-%H%M)
-echo "[$(date '+%F %T')] 开始 pg_dump" >> $LOG
-sudo -u postgres pg_dump -d quiz -Fc -f $DIR/quiz-$TS.dump >> $LOG 2>&1
-if [ $? -eq 0 ]; then
-  chmod 600 $DIR/quiz-$TS.dump 2>/dev/null
-  echo "[$(date '+%F %T')] 完成: quiz-$TS.dump ($(du -h $DIR/quiz-$TS.dump | cut -f1))" >> $LOG
+TMP_DUMP="$DIR/.quiz-$TS.dump.tmp"
+FINAL_DUMP="$DIR/quiz-$TS.dump"
+
+echo "[$(date '+%F %T')] 开始 pg_dump" >> "$LOG"
+if sudo -u postgres pg_dump -d quiz -Fc -f "$TMP_DUMP" >> "$LOG" 2>&1 \
+   && [ -s "$TMP_DUMP" ] \
+   && pg_restore -l "$TMP_DUMP" >/dev/null 2>>"$LOG"; then
+  chmod 600 "$TMP_DUMP" 2>/dev/null || true
+  mv -f "$TMP_DUMP" "$FINAL_DUMP"
+  echo "[$(date '+%F %T')] 完成: quiz-$TS.dump ($(du -h "$FINAL_DUMP" | cut -f1))" >> "$LOG"
 else
-  echo "[$(date '+%F %T')] 失败" >> $LOG
+  rm -f "$TMP_DUMP"
+  echo "[$(date '+%F %T')] 失败: pg_dump 或归档完整性校验未通过，已清理临时文件" >> "$LOG"
+  exit 1
 fi
-find $DIR -name 'quiz-2*.dump' -mtime +14 -delete 2>/dev/null
+
+find "$DIR" -name 'quiz-2*.dump' -mtime +14 -delete 2>/dev/null || true
+find "$DIR" -name '.*.tmp' -mtime +1 -delete 2>/dev/null || true
 
 # 每周日备份题目图片（/opt/quiz-assets，约 42MB），保留 28 天
 if [ "$(date +%u)" = "7" ]; then
-  tar -czf $DIR/assets-$TS.tar.gz -C /opt quiz-assets >> $LOG 2>&1
-  if [ $? -eq 0 ]; then
-    chmod 600 $DIR/assets-$TS.tar.gz 2>/dev/null
-    echo "[$(date '+%F %T')] 图片备份完成: assets-$TS.tar.gz ($(du -h $DIR/assets-$TS.tar.gz | cut -f1))" >> $LOG
+  TMP_ASSETS="$DIR/.assets-$TS.tar.gz.tmp"
+  FINAL_ASSETS="$DIR/assets-$TS.tar.gz"
+  if tar -czf "$TMP_ASSETS" -C /opt quiz-assets >> "$LOG" 2>&1 \
+     && [ -s "$TMP_ASSETS" ] \
+     && tar -tzf "$TMP_ASSETS" >/dev/null 2>>"$LOG"; then
+    chmod 600 "$TMP_ASSETS" 2>/dev/null || true
+    mv -f "$TMP_ASSETS" "$FINAL_ASSETS"
+    echo "[$(date '+%F %T')] 图片备份完成: assets-$TS.tar.gz ($(du -h "$FINAL_ASSETS" | cut -f1))" >> "$LOG"
   else
-    echo "[$(date '+%F %T')] 图片备份失败" >> $LOG
+    rm -f "$TMP_ASSETS"
+    echo "[$(date '+%F %T')] 图片备份失败，已清理临时文件" >> "$LOG"
+    exit 1
   fi
-  find $DIR -name 'assets-*.tar.gz' -mtime +28 -delete 2>/dev/null
+  find "$DIR" -name 'assets-*.tar.gz' -mtime +28 -delete 2>/dev/null || true
 fi

@@ -1,34 +1,53 @@
 <script setup lang="ts">
 // 默认布局：桌面 5 组导航 + 搜索框 + 用户菜单；移动端 4 Tab
-const { loggedIn, logout } = useAuth()
+const { loggedIn, authSeq, logout } = useAuth()
 const api = useApi()
 const route = useRoute()
 const router = useRouter()
 
 const q = ref('')
 const user = ref<any>(null)
-let loadingMe = false
+let meReqSeq = 0
+let meLoading = false
 
 async function loadMe() {
-  if (!loggedIn.value || loadingMe) return
-  loadingMe = true
-  try {
-    user.value = await api.get('/api/auth/me')
-  } catch {
+  if (!loggedIn.value) {
+    meLoading = false
     user.value = null
+    return
+  }
+  const seq = ++meReqSeq
+  meLoading = true
+  try {
+    const profile = await api.get('/api/auth/me')
+    if (seq === meReqSeq && loggedIn.value) {
+      user.value = profile
+    }
+  } catch {
+    if (seq === meReqSeq) {
+      user.value = null
+    }
   } finally {
-    loadingMe = false
+    if (seq === meReqSeq) {
+      meLoading = false
+    }
   }
 }
 
-watch(loggedIn, async (v) => {
-  if (!v) { user.value = null; return }
+watch([loggedIn, authSeq], async ([v]) => {
+  if (!v) {
+    meReqSeq += 1
+    meLoading = false
+    user.value = null
+    return
+  }
+  user.value = null
   await loadMe()
 }, { immediate: true })
 
-// 首屏 /api/auth/me 若因瞬时超时/502 失败，路由切换时自动补拉，避免管理员入口永久消失
+// 首屏 /api/auth/me 若因瞬时超时/502 失败，路由切换时自动补拉（已有在途请求时不重复并发）
 watch(() => route.fullPath, () => {
-  if (loggedIn.value && !user.value) loadMe()
+  if (loggedIn.value && !user.value && !meLoading) loadMe()
 })
 
 function search() {

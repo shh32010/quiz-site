@@ -1,9 +1,19 @@
 <script setup lang="ts">
-// 错题本
+// 错题本（服务端筛选与分页，支持超过 300 题浏览与按条件全量打印）
 import { TYPE_LABEL, TYPE_TABS } from '~/utils/constants'
-import { WRONG_STATUS_TABS, buildWrongPracticeUrl, filterWrongRows, fmtReviewDue, type WrongStatusFilter } from '~/utils/wrong'
+import { renderMathText } from '~/utils/math'
+import { parseQuestionOptions } from '~/utils/question'
+import {
+  WRONG_STATUS_TABS,
+  buildWrongListQuery,
+  buildWrongPracticeUrl,
+  fmtReviewDue,
+  resolveWrongTotalPages,
+  type WrongStatusFilter,
+} from '~/utils/wrong'
 
 definePageMeta({ middleware: 'auth' })
+
 interface WrongRow {
   questionId: number
   questionType: number
@@ -19,91 +29,121 @@ interface WrongResponse {
   total: number
   pending: number
   unavailable?: number
+  filteredTotal?: number
+  page?: number
+  size?: number
+  typeCounts?: Array<{ type: number; count: number }>
+  statusCounts?: Record<string, number>
   rows: WrongRow[]
 }
 
 const api = useApi()
+const toast = useToast()
 const data = ref<WrongResponse | null>(null)
 const loading = ref(true)
 const error = ref('')
+const selectedType = ref(0)
+const statusFilter = ref<WrongStatusFilter>('all')
+const page = ref(1)
+const size = 50
+let loadSeq = 0
 
-async function load() {
+async function load(targetPage = page.value) {
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   try {
-    data.value = await api.get('/api/wrong')
+    const res = await api.get<WrongResponse>(
+      buildWrongListQuery(statusFilter.value, selectedType.value, targetPage, size),
+    )
+    if (seq !== loadSeq) return
+    const count = Number(res.filteredTotal ?? res.rows?.length ?? 0)
+    const maxPage = resolveWrongTotalPages(count, size)
+    if (targetPage > maxPage && count > 0) {
+      await load(maxPage)
+      return
+    }
+    data.value = res
+    page.value = res.page ?? targetPage
   } catch (e: any) {
-    error.value = e.message
+    if (seq !== loadSeq) return
+    error.value = e.message ?? '加载失败'
   } finally {
-    loading.value = false
+    if (seq === loadSeq) {
+      loading.value = false
+    }
   }
 }
-onMounted(load)
 
-const selectedType = ref(0)
-const statusFilter = ref<WrongStatusFilter>('all')
-const typeCounts = computed<Record<number, number>>(() => {
+onMounted(() => load(1))
+
+function onChangeType(nextType: number | string) {
+  const normalized = Number(nextType) || 0
+  if (selectedType.value === normalized) return
+  selectedType.value = normalized
+  page.value = 1
+  load(1)
+}
+
+function onChangeStatus(nextStatus: WrongStatusFilter | string | number) {
+  const normalized = String(nextStatus) as WrongStatusFilter
+  if (statusFilter.value === normalized) return
+  statusFilter.value = normalized
+  page.value = 1
+  load(1)
+}
+
+const typeCountsMap = computed<Record<number, number>>(() => {
   const m: Record<number, number> = {}
-  for (const q of data.value?.rows ?? []) {
-    const t = Number(q.questionType)
-    m[t] = (m[t] ?? 0) + 1
+  for (const item of data.value?.typeCounts ?? []) {
+    m[Number(item.type)] = Number(item.count)
   }
   return m
 })
-const statusTabs = computed(() => {
-  const rows = data.value?.rows ?? []
-  return WRONG_STATUS_TABS.map(tab => ({
-    ...tab,
-    count: filterWrongRows(rows, selectedType.value, tab.value).length,
-  }))
-})
-const filteredRows = computed(() => {
-  const rows = data.value?.rows ?? []
-  return filterWrongRows(rows, selectedType.value, statusFilter.value)
-})
+
 const typeTabs = computed(() => TYPE_TABS.map(t => ({
   ...t,
-  count: t.value === 0 ? (data.value?.total ?? 0) : (typeCounts.value[t.value] ?? 0),
+  count: t.value === 0 ? (data.value?.total ?? 0) : (typeCountsMap.value[t.value] ?? 0),
 })))
+
+const statusTabs = computed(() => {
+  const sc = data.value?.statusCounts ?? {}
+  return WRONG_STATUS_TABS.map(tab => ({
+    ...tab,
+    count: Number(sc[tab.value] ?? 0),
+  }))
+})
+
+const currentRows = computed(() => data.value?.rows ?? [])
+const filteredTotal = computed(() => data.value?.filteredTotal ?? currentRows.value.length)
+const totalPages = computed(() => resolveWrongTotalPages(filteredTotal.value, size))
+const canPracticeFiltered = computed(() =>
+  Boolean(data.value && (data.value.total - (data.value.unavailable ?? 0)) > 0 && filteredTotal.value > 0),
+)
 
 const printing = ref(false)
 const printRows = ref<any[]>([])
-const filteredPrintRows = computed(() => {
-  const allowedIds = new Set(filteredRows.value.map((r: any) => Number(r.questionId)))
-  return printRows.value.filter(row => allowedIds.has(Number(row.questionId)))
-})
 
-/** 解析选项 JSON，按 A/B/C/D 排序 */
-function options(row: any): [string, string][] {
-  try {
-    const raw = row.optionJson
-    if (!raw) return []
-    const obj = typeof raw === 'string' ? JSON.parse(raw) : raw
-    return Object.entries(obj as Record<string, string>)
-      .sort(([a], [b]) => a.localeCompare(b))
-  } catch {
-    return []
-  }
-}
-
-/** 加载完整题目后调用浏览器打印；打印区只在 print 媒体下显示 */
+/** 按当前筛选条件从服务端加载可打印错题并调起浏览器打印（使用 Toast 提示，不覆盖主列表状态） */
 async function printPage() {
   if (typeof window === 'undefined') return
-  if (!printRows.value.length) {
-    printing.value = true
-    try {
-      const r = await api.get<{ rows: any[] }>('/api/wrong/print')
-      printRows.value = r.rows ?? []
-    } catch (e: any) {
-      error.value = e.message ?? '打印数据加载失败'
-      return
-    } finally {
-      printing.value = false
-    }
+  printing.value = true
+  try {
+    const params = new URLSearchParams()
+    if (statusFilter.value !== 'all') params.set('status', statusFilter.value)
+    if (selectedType.value > 0) params.set('type', String(selectedType.value))
+    const qs = params.toString()
+    const r = await api.get<{ rows: any[] }>(`/api/wrong/print${qs ? `?${qs}` : ''}`)
+    printRows.value = r.rows ?? []
+  } catch (e: any) {
+    toast.show(e?.message ?? '打印数据加载失败', 'error')
+    return
+  } finally {
+    printing.value = false
   }
   await nextTick()
-  if (!filteredPrintRows.value.length) {
-    error.value = '当前题型暂无可打印错题'
+  if (!printRows.value.length) {
+    toast.show('当前筛选条件下暂无可打印错题', 'warn')
     return
   }
   window.print()
@@ -114,60 +154,62 @@ async function printPage() {
   <section class="space-y-4">
     <UiPageHeader title="错题本" subtitle="按间隔复习；已下架题不可进入" class="print:hidden">
       <template #actions>
-        <NuxtLink v-if="data && (data.total - (data.unavailable ?? 0)) > 0"
+        <NuxtLink v-if="canPracticeFiltered"
                   :to="buildWrongPracticeUrl(selectedType, statusFilter)"
                   class="print:hidden inline-flex min-h-11 items-center rounded-lg bg-brand px-4 text-sm font-medium text-white hover:bg-brand-hover">
           {{ selectedType || statusFilter !== 'all' ? '复习当前筛选错题' : '复习全部错题' }}
         </NuxtLink>
-        <NuxtLink v-if="data && (data.total - (data.unavailable ?? 0)) > 0"
+        <NuxtLink v-if="canPracticeFiltered"
                   :to="buildWrongPracticeUrl(selectedType, statusFilter, 20)"
-                  class="print:hidden inline-flex min-h-11 items-center rounded-lg border border-line-strong bg-surface-card text-fg-primary outline-none focus:border-brand px-4 text-sm font-medium text-fg-secondary hover:border-brand hover:text-brand">
+                  class="print:hidden inline-flex min-h-11 items-center rounded-lg border border-line-strong bg-surface-card px-4 text-sm font-medium text-fg-secondary outline-none hover:border-brand hover:text-brand focus:border-brand">
           抽测 20 题
         </NuxtLink>
-        <UiButton v-if="data" class="print:hidden" variant="secondary" size="md"
+        <UiButton v-if="canPracticeFiltered" class="print:hidden" variant="secondary" size="md"
                   :loading="printing" @click="printPage">
           {{ printing ? '准备中…' : '打印错题' }}
         </UiButton>
       </template>
     </UiPageHeader>
 
-    <UiState :loading="loading" :error="error" @retry="load">
-      <template v-if="data">
-        <UiCard padded="sm" class="print:hidden">
-          <div class="flex flex-wrap items-center gap-3">
-            <div>
-              <p class="text-2xl font-bold tabular-nums text-fg-primary">{{ data.pending }}</p>
-              <p class="text-xs text-fg-muted">待复习</p>
-            </div>
-            <div class="h-8 w-px bg-line-subtle" />
-            <div>
-              <p class="text-2xl font-bold tabular-nums text-fg-primary">{{ data.total }}</p>
-              <p class="text-xs text-fg-muted">全部错题</p>
-            </div>
-            <UiBadge v-if="data.unavailable" tone="slate" class="ml-auto">
-              {{ data.unavailable }} 题已下架
-            </UiBadge>
+    <div v-if="data" class="space-y-4 print:hidden">
+      <UiCard padded="sm">
+        <div class="flex flex-wrap items-center gap-3">
+          <div>
+            <p class="text-2xl font-bold tabular-nums text-fg-primary">{{ data.pending }}</p>
+            <p class="text-xs text-fg-muted">待复习</p>
           </div>
-        </UiCard>
-
-        <div class="space-y-2 print:hidden">
-          <UiTabs v-model="selectedType" :items="typeTabs" />
-          <UiTabs v-model="statusFilter" :items="statusTabs" />
+          <div class="h-8 w-px bg-line-subtle" />
+          <div>
+            <p class="text-2xl font-bold tabular-nums text-fg-primary">{{ data.total }}</p>
+            <p class="text-xs text-fg-muted">全部错题</p>
+          </div>
+          <UiBadge v-if="data.unavailable" tone="slate" class="ml-auto">
+            {{ data.unavailable }} 题已下架
+          </UiBadge>
         </div>
+      </UiCard>
 
-        <p v-if="!filteredRows.length" class="rounded-xl border border-line-subtle bg-surface-card px-5 py-8 text-center text-sm text-fg-muted">
+      <div class="space-y-2">
+        <UiTabs :model-value="selectedType" :items="typeTabs" @update:model-value="onChangeType" />
+        <UiTabs :model-value="statusFilter" :items="statusTabs" @update:model-value="onChangeStatus" />
+      </div>
+    </div>
+
+    <UiState :loading="loading" :error="error" @retry="load(page)">
+      <template v-if="data">
+        <p v-if="!currentRows.length" class="rounded-xl border border-line-subtle bg-surface-card px-5 py-8 text-center text-sm text-fg-muted print:hidden">
           {{ selectedType || statusFilter !== 'all' ? '当前筛选条件下暂无错题。' : '还没有错题。' }}
         </p>
 
         <ul v-else class="divide-y divide-line-subtle overflow-hidden rounded-xl border border-line-subtle bg-surface-card print:hidden">
-          <li v-for="q in filteredRows" :key="q.questionId">
-            <NuxtLink :to="q.available === false ? '/wrong' : `/practice?mode=single&target=${q.questionId}`"
+          <li v-for="q in currentRows" :key="q.questionId">
+            <NuxtLink :to="q.available === false ? '/wrong' : `/practice?mode=single&target=${q.questionId}&from=/wrong`"
                       :title="q.available === false ? '题目已下架，暂不可复习' : '点击复习这道错题'"
                       class="flex min-h-14 items-start gap-3 px-4 py-3 hover:bg-surface-muted"
                       :class="q.available === false ? 'pointer-events-none opacity-60' : ''">
               <UiBadge class="mt-0.5 shrink-0">{{ TYPE_LABEL[q.questionType] ?? q.questionType }}</UiBadge>
               <div class="min-w-0 flex-1">
-                <span class="text-sm leading-6 text-fg-primary">{{ formatText(q.stem) }}</span>
+                <span class="text-sm leading-6 text-fg-primary" v-html="renderMathText(q.stem)"></span>
                 <p class="mt-1 flex flex-wrap items-center gap-2 text-xs text-fg-muted">
                   <UiBadge tone="red">错 {{ q.wrongCount }} 次</UiBadge>
                   <span>· {{ fmtReviewDue(q.nextReviewAt, q.resolved) }}</span>
@@ -184,22 +226,28 @@ async function printPage() {
             </NuxtLink>
           </li>
         </ul>
+
+        <div v-if="totalPages > 1" class="flex items-center justify-center gap-2 pt-2 print:hidden">
+          <UiButton v-if="page > 1" variant="secondary" size="md" @click="load(page - 1)">上一页</UiButton>
+          <span class="text-sm tabular-nums text-fg-muted">{{ page }} / {{ totalPages }}</span>
+          <UiButton v-if="page < totalPages" variant="secondary" size="md" @click="load(page + 1)">下一页</UiButton>
+        </div>
       </template>
     </UiState>
 
     <!-- 打印视图：只在浏览器打印/导出 PDF 时显示 -->
-    <div v-if="filteredPrintRows.length" class="hidden print:block">
+    <div v-if="printRows.length" class="hidden print:block">
       <h1 class="text-lg font-bold">错题本</h1>
-      <p class="mt-1 text-xs text-fg-secondary">共 {{ filteredPrintRows.length }} 题</p>
+      <p class="mt-1 text-xs text-fg-secondary">共 {{ printRows.length }} 题</p>
       <ol class="mt-4 space-y-4">
-        <li v-for="(row, i) in filteredPrintRows" :key="row.questionId" class="break-inside-avoid">
-          <p class="whitespace-pre-wrap text-sm font-medium">{{ i + 1 }}. {{ formatText(row.stem) }}</p>
-          <p v-for="[k, v] in options(row)" :key="k" class="ml-4 whitespace-pre-wrap text-sm">
-            {{ k }}. {{ formatText(v) }}
+        <li v-for="(row, i) in printRows" :key="row.questionId" class="break-inside-avoid">
+          <p class="whitespace-pre-wrap text-sm font-medium">{{ i + 1 }}. <span v-html="renderMathText(row.stem)"></span></p>
+          <p v-for="[k, v] in parseQuestionOptions(row.questionType, row.optionJson)" :key="k" class="ml-4 whitespace-pre-wrap text-sm">
+            {{ k }}. <span v-html="renderMathText(v)"></span>
           </p>
-          <p class="mt-1 text-sm"><b>正确答案：</b>{{ formatText(row.correct) }}</p>
+          <p class="mt-1 text-sm"><b>正确答案：</b><span v-html="renderMathText(row.correct)"></span></p>
           <p v-if="row.analysis" class="mt-1 whitespace-pre-wrap text-sm text-fg-secondary">
-            <b>解析：</b>{{ formatText(row.analysis) }}
+            <b>解析：</b><span v-html="renderMathText(row.analysis)"></span>
           </p>
         </li>
       </ol>

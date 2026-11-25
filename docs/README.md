@@ -39,6 +39,7 @@ docs/
 
 | 文件 | 用途 |
 | :--- | :--- |
+| [`sql/00_baseline_schema.sql`](sql/00_baseline_schema.sql) | **生产数据库纯净结构基线**（全量表、视图、索引、PL/pgSQL 函数与触发器，不含业务数据与临时备份表） |
 | [`sql/email_login.sql`](sql/email_login.sql) | `profiles.email`、`token_version`、`password_reset_token` 表与授权 |
 | [`sql/forgot_password.sql`](sql/forgot_password.sql) | 管理员兜底的 `password_reset_request` 表 |
 | [`sql/user_last_login.sql`](sql/user_last_login.sql) | `profiles.last_ip`、`last_login_at` |
@@ -56,6 +57,7 @@ docs/
 | [`sql/schema_feedback_question_nullable_20261030.sql`](sql/schema_feedback_question_nullable_20261030.sql) | `feedback.question_id` 允许为空（支持「联系作者」通用消息） |
 | [`sql/schema_role_unlimited_20261031.sql`](sql/schema_role_unlimited_20261031.sql) | `profiles.role` 新增 `unlimited` 免限角色 |
 | [`sql/schema_site_announcement_20261102.sql`](sql/schema_site_announcement_20261102.sql) | 站内公告表 `site_announcement`（支持 `/admin` 在线热更新） |
+| [`sql/schema_soft_delete_and_ai_mode_20261124.sql`](sql/schema_soft_delete_and_ai_mode_20261124.sql) | 软删除跨层一致性加固（恢复重置 `wrong_count`、复盘/组卷过滤 `deleted_at`）及 AI `guide_v2` 约束扩充 |
 
 ---
 
@@ -128,8 +130,9 @@ docs/
 - [`archive/202610-data-fixes/`](archive/202610-data-fixes/README.md)：章直属题归位（2026-10-21）
 - [`archive/20261102-data-fixes/`](archive/20261102-data-fixes/README.md)：题库四大专项治理（2026-11-02）
 - [`archive/20261111-announcement/`](archive/20261111-announcement/README.md)：公告卡片固定 4 条（2026-11-11）
+- [`archive/20261120-data-fixes/`](archive/20261120-data-fixes/README.md)：反馈 76–82、重复题 337865、124 道误标判断题与公式转义清洗（2026-11-20）
 
 ## 6. SQL 编写与执行规范
 
-1. **命名约定**：结构/函数变更放 `docs/sql/schema_<主题>_<YYYYMMDD>.sql`；一次性数据修复执行后归档至 `docs/archive/`。
-2. **执行纪律**：生产库 DML 必须包裹在事务中，修改前先创建备份表或导出 CSV；金标题目（`is_gold=true`）受触发器保护不得批量覆盖；修改题目/章节/知识点后必须执行 `redis-cli FLUSHDB`。
+1. **命名约定**：结构/函数变更放 `docs/sql/schema_<主题>_<YYYYMMDD>.sql`；一次性数据修复执行后归档说明至 `docs/archive/`（原始 SQL 移入 `private/archive-data/`）。
+2. **执行纪律**：生产库 DML 必须包裹在事务中，修改前先创建备份表或导出 CSV；金标题目（`is_golden=true`）受触发器保护不得批量覆盖；修改题目/章节/知识点后必须执行 `redis-cli FLUSHDB`。

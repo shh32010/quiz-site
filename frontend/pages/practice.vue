@@ -512,6 +512,7 @@ async function submit() {
       review.value = rv
       if (!rv) notice.value = '答案已记录，但解析加载失败，可稍后重试'
       markSheetAnswered(qid, result)
+      useUserMarks().invalidateMarks()
     }
 
     if (canAutoNext.value && feedback.value?.is_correct && !isLast.value) {
@@ -590,19 +591,23 @@ function exitWithoutSaving() {
   leavePractice()
 }
 
+let aiReqSeq = 0
+let variantReqSeq = 0
+
 async function askAi(guide = false) {
   if (guest.value) { ai.value = { loading: false, content: '', err: '登录后可使用 AI 答疑' }; return }
   const qid = question.value?.id
-  if (!qid) return
+  if (!qid || ai.value.loading) return
+  const seq = ++aiReqSeq
   ai.value = { loading: true, content: '', err: '' }
   try {
     const r = await api.post<{ content: string }>('/api/ai/explain', {
       questionId: qid, mode: guide ? 'guide' : 'explain',
     })
-    if (question.value?.id !== qid) return
+    if (seq !== aiReqSeq || question.value?.id !== qid) return
     ai.value = { loading: false, content: r.content, err: '' }
   } catch (e: any) {
-    if (question.value?.id !== qid) return
+    if (seq !== aiReqSeq || question.value?.id !== qid) return
     ai.value = { loading: false, content: '', err: e.message }
   }
 }
@@ -615,6 +620,7 @@ async function toggleFav() {
     const r: any = favorited.value
       ? await api.del(`/api/favorites/${id}`)
       : await api.post(`/api/favorites/${id}`, {})
+    useUserMarks().invalidateMarks()
     if (question.value?.id !== id) return
     favorited.value = Boolean(r.favorited)
   } catch { /* 忽略 */ }
@@ -623,14 +629,15 @@ async function toggleFav() {
 async function askVariant() {
   if (guest.value) { variant.value = { loading: false, content: '', err: '登录后可使用' }; return }
   const qid = question.value?.id
-  if (!qid) return
+  if (!qid || variant.value.loading) return
+  const seq = ++variantReqSeq
   variant.value = { loading: true, content: '', err: '' }
   try {
     const r = await api.post<{ content: string }>('/api/ai/variant', { questionId: qid })
-    if (question.value?.id !== qid) return
+    if (seq !== variantReqSeq || question.value?.id !== qid) return
     variant.value = { loading: false, content: r.content, err: '' }
   } catch (e: any) {
-    if (question.value?.id !== qid) return
+    if (seq !== variantReqSeq || question.value?.id !== qid) return
     variant.value = { loading: false, content: '', err: e.message }
   }
 }

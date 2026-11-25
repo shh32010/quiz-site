@@ -18,7 +18,6 @@ import java.util.Map;
 public class StatsController {
 
     private final JdbcTemplate jdbc;
-    private volatile long lastCleanup = 0;
 
     public StatsController(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
@@ -60,7 +59,6 @@ public class StatsController {
                 values (?, ?, ?, ?)
                 """, path, visitor, normalizeReferrer(req.referrer()), Boolean.TRUE.equals(req.mobile()));
 
-        cleanupOld();
         return Map.of("ok", true);
     }
 
@@ -112,19 +110,5 @@ public class StatsController {
         return ua.contains("bot") || ua.contains("spider") || ua.contains("crawler")
                 || ua.contains("headless") || ua.contains("curl") || ua.contains("wget")
                 || ua.contains("python-requests") || ua.contains("uptimerobot");
-    }
-
-    /** 每小时最多清理一次 180 天前的数据 */
-    private void cleanupOld() {
-        long now = System.currentTimeMillis();
-        if (now - lastCleanup < 3_600_000L) {
-            return;
-        }
-        lastCleanup = now;
-        try {
-            jdbc.update("delete from page_view where created_at < now() - interval '180 days'");
-        } catch (Exception ignored) {
-            // 清理失败不影响采集
-        }
     }
 }

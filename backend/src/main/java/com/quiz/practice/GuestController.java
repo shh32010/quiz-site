@@ -4,8 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -39,6 +39,21 @@ public class GuestController {
     private static final int LOCAL_FALLBACK_MAX_KEYS = 10_000;
     private static final Duration QUOTA_TTL = Duration.ofHours(25);
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
+
+    /** 单次 RTT 原子完成：已存在放行 -> 检查容量上限 -> 写入题号并设置过期时间 */
+    private static final DefaultRedisScript<Long> ACQUIRE_QUOTA_SCRIPT;
+
+    static {
+        ACQUIRE_QUOTA_SCRIPT = new DefaultRedisScript<>();
+        ACQUIRE_QUOTA_SCRIPT.setResultType(Long.class);
+        ACQUIRE_QUOTA_SCRIPT.setScriptText("""
+                if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then return 1 end
+                if redis.call('SCARD', KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
+                redis.call('SADD', KEYS[1], ARGV[1])
+                redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+                return 1
+                """);
+    }
 
     public record Req(Integer questionId, String answer) {}
 
@@ -112,25 +127,18 @@ public class GuestController {
                 : "游客今日试做已达 20 题上限，登录后可继续练习";
     }
 
-    /** 在 Redis Set 中原子登记去重题号，超限时回滚新增项；Redis 异常自动降级本地有界表 */
+    /** 使用 Redis Lua 脚本原子登记去重题号；Redis 异常自动降级本地有界表 */
     private boolean tryAcquire(String key, String day, int questionId, int limit) {
         if (redis != null) {
             try {
-                SetOperations<String, String> ops = redis.opsForSet();
-                String qid = String.valueOf(questionId);
-                if (Boolean.TRUE.equals(ops.isMember(key, qid))) {
-                    return true;
-                }
-                Long added = ops.add(key, qid);
-                redis.expire(key, QUOTA_TTL);
-                Long count = ops.size(key);
-                if (count != null && count > limit) {
-                    if (added != null && added > 0) {
-                        ops.remove(key, qid);
-                    }
-                    return false;
-                }
-                return true;
+                Long res = redis.execute(
+                        ACQUIRE_QUOTA_SCRIPT,
+                        List.of(key),
+                        String.valueOf(questionId),
+                        String.valueOf(limit),
+                        String.valueOf(QUOTA_TTL.toSeconds())
+                );
+                return Long.valueOf(1L).equals(res);
             } catch (Exception e) {
                 log.warn("Redis 游客限流异常，降级为本地内存限流: {}", e.getMessage());
             }
@@ -168,13 +176,6 @@ public class GuestController {
         String real = request.getHeader("X-Real-IP");
         if (real != null && !real.isBlank()) {
             return truncate(real.trim());
-        }
-        String xff = request.getHeader("X-Forwarded-For");
-        if (xff != null && !xff.isBlank()) {
-            String first = xff.split(",")[0].trim();
-            if (!first.isEmpty()) {
-                return truncate(first);
-            }
         }
         String remote = request.getRemoteAddr();
         return remote == null || remote.isBlank() ? "unknown" : truncate(remote.trim());
