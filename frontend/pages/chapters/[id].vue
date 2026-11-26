@@ -16,15 +16,17 @@ const page = computed(() => Number(route.query.page) || 1)
 const type = computed(() => Number(route.query.type) || 0)
 const chapterId = computed(() => Number(route.params.id))
 
-const { data } = await useFetch<any>('/api/questions', {
-  query: {
-    chapter: chapterId,
-    page,
-    size: 50,
-    type: computed(() => type.value || undefined),
-  },
-})
-const { data: chapterInfo } = await useFetch<any>(() => `/api/chapters/${chapterId.value}`)
+const [{ data }, { data: chapterInfo }] = await Promise.all([
+  useFetch<any>('/api/questions', {
+    query: {
+      chapter: chapterId,
+      page,
+      size: 50,
+      type: computed(() => type.value || undefined),
+    },
+  }),
+  useFetch<any>(() => `/api/chapters/${chapterId.value}`),
+])
 const chapterLevel = computed(() => Number(chapterInfo.value?.level))
 const isPractical = computed(() => Number(chapterInfo.value?.subjectId) === 5)
 const canCompose = computed(() => chapterLevel.value === 1 || chapterLevel.value === 2)
@@ -91,6 +93,11 @@ onMounted(() => {
   refreshMarks()
 })
 
+// 切换章节、翻页或切换题型时自动重置本页标记筛选，防止目标页无错题/收藏时锁死为空列表
+watch([chapterId, page, type], () => {
+  markFilter.value = 'all'
+})
+
 function switchType(value: number | string) {
   const next = Number(value) || 0
   router.push({ query: { ...route.query, type: next || undefined, page: undefined } })
@@ -146,7 +153,7 @@ async function composeChapter() {
 
     <div class="sticky top-14 z-20 -mx-3 space-y-2 border-y border-line-subtle bg-page/95 px-3 py-2 backdrop-blur sm:-mx-4 sm:px-4">
       <UiTabs :model-value="type" :items="typeTabs" @update:model-value="switchType" />
-      <div v-if="loggedIn && (pageWrongCount > 0 || pageFavCount > 0)" class="flex flex-wrap items-center gap-1.5 text-xs">
+      <div v-if="loggedIn && (markFilter !== 'all' || pageWrongCount > 0 || pageFavCount > 0)" class="flex flex-wrap items-center gap-1.5 text-xs">
         <button type="button" class="min-h-9 rounded-full border px-3 transition"
                 :class="markFilter === 'all' ? 'border-brand bg-brand-soft font-medium text-brand-on-soft' : 'border-line-subtle bg-surface-card text-fg-secondary'"
                 @click="markFilter = 'all'">本页全部</button>

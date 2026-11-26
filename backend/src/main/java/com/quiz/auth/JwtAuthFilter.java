@@ -38,9 +38,14 @@ public class JwtAuthFilter extends OncePerRequestFilter {
             JwtService.TokenInfo info = jwtService.parse(token);
             String role = info == null ? null : currentRole(info);
             if (role != null) {
-                String authority = "admin".equals(role) ? "ROLE_ADMIN" : "ROLE_USER";
-                var auth = new UsernamePasswordAuthenticationToken(
-                        info.uid(), null, List.of(new SimpleGrantedAuthority(authority)));
+                List<SimpleGrantedAuthority> authorities = switch (role) {
+                    case "admin" -> List.of(new SimpleGrantedAuthority("ROLE_ADMIN"));
+                    case "unlimited" -> List.of(
+                            new SimpleGrantedAuthority("ROLE_USER"),
+                            new SimpleGrantedAuthority("ROLE_UNLIMITED"));
+                    default -> List.of(new SimpleGrantedAuthority("ROLE_USER"));
+                };
+                var auth = new UsernamePasswordAuthenticationToken(info.uid(), null, authorities);
                 SecurityContextHolder.getContext().setAuthentication(auth);
             }
         }

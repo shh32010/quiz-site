@@ -48,6 +48,7 @@ spring:
     properties:
       mail.smtp.auth: true
       mail.smtp.ssl.enable: true
+      mail.smtp.ssl.checkserveridentity: true
       mail.smtp.connectiontimeout: 5000
       mail.smtp.timeout: 5000
       mail.smtp.writetimeout: 5000
@@ -57,8 +58,8 @@ quiz:
   jwt:
     secret: ${QUIZ_JWT_SECRET:}      # 生产由环境变量注入，禁止硬编码
     expire-seconds: 604800           # 7 天
-  # 站点对外地址，用于拼接重置链接（备案通过后改成正式域名）
-  site-url: ${QUIZ_SITE_URL:https://101-37-14-222.sslip.io}
+  # 站点对外地址，用于拼接重置与验证链接
+  site-url: ${QUIZ_SITE_URL:https://quiz.teacher-wishes.asia}
   mail:
     from: ${QUIZ_MAIL_FROM:}         # 发信地址，如 noreply@mail.teacher-wishes.asia
   cors:

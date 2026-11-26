@@ -73,4 +73,49 @@ class PasswordResetControllerTest {
         capturedTask[0].run();
         verify(mail, times(1)).sendResetLink(eq("bob@example.com"), eq("bob"), anyString());
     }
+
+    @Test
+    void forgotDoesNotCreateAdminTicketForUnverifiedEmail() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UserRepository users = mock(UserRepository.class);
+        MailService mail = mock(MailService.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+
+        User unverified = new User();
+        unverified.setId(UUID.randomUUID());
+        unverified.setUsername("unverified_user");
+        unverified.setEmail("u@example.com");
+        unverified.setEmailVerified(false);
+        when(users.findByEmailIgnoreCase("u@example.com")).thenReturn(List.of(unverified));
+
+        PasswordResetController controller = new PasswordResetController(jdbc, users, mail, encoder, Runnable::run);
+        Map<String, Object> res = controller.forgot(new PasswordResetController.ForgotReq("u@example.com"));
+
+        assertThat(res.get("ok")).isEqualTo(true);
+        // 未验证邮箱不得自动刷入后台工单表
+        verify(jdbc, never()).update(contains("insert into password_reset_request"), any(), any(), any());
+    }
+
+    @Test
+    void forgotReleasesCooldownAndFallsBackToIdempotentAdminTicketWhenSmtpFails() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UserRepository users = mock(UserRepository.class);
+        MailService mail = mock(MailService.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+
+        User u = verifiedUser("carol", "carol@example.com");
+        when(users.findByEmailIgnoreCase("carol@example.com")).thenReturn(List.of(u));
+        when(jdbc.queryForObject(contains("from password_reset_token"), eq(Integer.class), eq(u.getId())))
+                .thenReturn(0);
+        when(mail.enabled()).thenReturn(true);
+        when(mail.sendResetLink(eq("carol@example.com"), eq("carol"), anyString())).thenReturn(false);
+
+        PasswordResetController controller = new PasswordResetController(jdbc, users, mail, encoder, Runnable::run);
+        controller.forgot(new PasswordResetController.ForgotReq("carol@example.com"));
+
+        verify(jdbc).queryForList(contains("pg_advisory_xact_lock"), eq(u.getId().toString()));
+        verify(jdbc).update(contains("created_at = now() - interval '50 seconds'"), anyString());
+        verify(jdbc).update(contains("on conflict (lower(username)) where status = 'open' do nothing"),
+                eq("carol"), eq("carol@example.com"), anyString());
+    }
 }

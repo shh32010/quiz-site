@@ -1,6 +1,7 @@
 package com.quiz.admin;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.transaction.TransactionStatus;
@@ -66,5 +67,46 @@ class AdminPasswordResetControllerTest {
         assertThat(String.valueOf(res.get("password"))).hasSize(16);
         verify(jdbc).update(contains("update profiles set password_hash"), eq("hashed-temp"), eq(targetId));
         verify(jdbc).update(contains("update password_reset_token set used_at = now()"), eq(targetId));
+        // 按用户名直接重置时，同步关闭该用户关联的未结工单
+        verify(jdbc).update(contains("update password_reset_request"), eq("student1"));
+    }
+
+    @Test
+    void resetRequestClaimsTicketAtomicallyAndDoesNotMarkRejectedOnDatabaseError() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+        UUID adminId = UUID.randomUUID();
+
+        // 1) 已被其他管理员抢先处理的工单 -> 原子 UPDATE 返回空列表，直接报已处理且不标 rejected
+        when(jdbc.queryForList(contains("where id = ? and status = 'open'"), eq(10L)))
+                .thenReturn(List.of());
+
+        AdminPasswordResetController controller = new AdminPasswordResetController(jdbc, encoder, syncTx());
+        assertThatThrownBy(() -> controller.resetRequest(adminId, 10L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("已处理");
+        verify(jdbc, never()).update(contains("set status = 'rejected'"), any(), anyLong());
+
+        // 2) 数据库瞬时超时异常 -> 事务回滚保持 open，绝不误标为 rejected 也不把 SQL 异常写入 admin_note
+        when(jdbc.queryForList(contains("where id = ? and status = 'open'"), eq(11L)))
+                .thenReturn(List.of(Map.of("username", "student2")));
+        when(jdbc.queryForList(contains("from profiles where lower(username)"), eq("student2")))
+                .thenThrow(new QueryTimeoutException("canceling statement due to lock timeout"));
+
+        assertThatThrownBy(() -> controller.resetRequest(adminId, 11L))
+                .isInstanceOf(QueryTimeoutException.class);
+        verify(jdbc, never()).update(contains("set status = 'rejected'"), any(), anyLong());
+
+        // 3) 目标账号不存在（真实业务非法） -> 标为 rejected
+        reset(jdbc);
+        when(jdbc.queryForList(contains("where id = ? and status = 'open'"), eq(12L)))
+                .thenReturn(List.of(Map.of("username", "ghost_user")));
+        when(jdbc.queryForList(contains("from profiles where lower(username)"), eq("ghost_user")))
+                .thenReturn(List.of());
+
+        assertThatThrownBy(() -> controller.resetRequest(adminId, 12L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("用户不存在");
+        verify(jdbc).update(contains("set status = 'rejected'"), eq("用户不存在"), eq(12L));
     }
 }

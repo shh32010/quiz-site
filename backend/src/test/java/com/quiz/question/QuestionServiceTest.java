@@ -50,5 +50,6 @@ class QuestionServiceTest {
         String sql = sqlCaptor.getValue();
         assertThat(sql).contains("e.paper_id = ?");
         assertThat(sql).doesNotContain("e.paper_id = 280");
+        assertThat(sql).contains("case when v_question_public.has_image then");
     }
 }

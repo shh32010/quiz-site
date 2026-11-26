@@ -15,6 +15,7 @@ const props = withDefaults(defineProps<{
 })
 const emit = defineEmits<{ 'update:modelValue': [value: boolean] }>()
 
+const mounted = ref(false)
 const dialogRef = ref<HTMLElement | null>(null)
 const closeBtnRef = ref<HTMLButtonElement | null>(null)
 let lastFocused: HTMLElement | null = null
@@ -22,6 +23,8 @@ let lastFocused: HTMLElement | null = null
 function close() {
   emit('update:modelValue', false)
 }
+
+const { isTopOverlay } = useOverlayScrollLock(toRef(props, 'modelValue'), { onEscape: close })
 
 function getFocusable(): HTMLElement[] {
   if (!dialogRef.value) return []
@@ -32,10 +35,15 @@ function getFocusable(): HTMLElement[] {
 
 function trapTab(e: KeyboardEvent) {
   const items = getFocusable()
-  if (!items.length) return
+  if (!items.length || !dialogRef.value) return
   const first = items[0]
   const last = items[items.length - 1]
   const active = document.activeElement as HTMLElement | null
+  if (!active || !dialogRef.value.contains(active)) {
+    e.preventDefault()
+    ;(e.shiftKey ? last : first).focus()
+    return
+  }
   if (e.shiftKey && active === first) {
     e.preventDefault()
     last.focus()
@@ -46,16 +54,11 @@ function trapTab(e: KeyboardEvent) {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (!props.modelValue) return
-  if (e.key === 'Escape') {
-    e.preventDefault()
-    close()
-  } else if (e.key === 'Tab') {
+  if (!props.modelValue || !isTopOverlay()) return
+  if (e.key === 'Tab') {
     trapTab(e)
   }
 }
-
-useOverlayScrollLock(toRef(props, 'modelValue'))
 
 function syncFocus(open: boolean) {
   if (typeof document === 'undefined') return
@@ -73,8 +76,12 @@ function syncFocus(open: boolean) {
   }
 }
 
-watch(() => props.modelValue, syncFocus, { immediate: true })
-onMounted(() => window.addEventListener('keydown', onKeydown))
+watch(() => props.modelValue, syncFocus)
+onMounted(() => {
+  mounted.value = true
+  window.addEventListener('keydown', onKeydown)
+  if (props.modelValue) syncFocus(true)
+})
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
   syncFocus(false)
@@ -88,7 +95,7 @@ const widths: Record<string, string> = {
 </script>
 
 <template>
-  <Teleport to="body">
+  <Teleport v-if="mounted" to="body">
     <div v-if="modelValue" class="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
          @click.self="closeOnBackdrop && close()">
       <div ref="dialogRef" class="max-h-[90vh] w-full overflow-hidden rounded-t-2xl border border-line-subtle bg-surface-elevated shadow-xl sm:rounded-2xl"

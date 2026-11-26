@@ -9,6 +9,9 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
@@ -24,14 +27,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 /**
  * AI 答疑：单题讲解 / 引导式思考 / 变式题 / 错题周报。
  * - explain 与 variant 强制校验用户已作答或已在错题本中，防止未作答套取标准答案与官方解析
  * - guide（引导式思考）允许未作答调用，缓存键使用 guide_v2，且 Prompt 仅含题干与选项（不含官方解析与答案）
  * - 命中缓存不调模型、不占 50 次生成配额，但对普通用户施加每日 200 道不同题的防爬读取上限
- * - 外部 HTTP 调用放在事务外，避免长耗时占满数据库连接池
+ * - 外部 HTTP 调用置于事务外，上游失败自动退还当日 1 次配额，并通过 SingleFlight 合并同题同模式并发生成
  */
 @Service
 public class AiService {
@@ -57,6 +67,15 @@ public class AiService {
                 """);
     }
 
+    private record FlightOutcome(String content, boolean cached) {}
+
+    /** 标识 Leader 在进入公共模型调用前因自身配额耗尽等原因退出，Follower 应自动接棒而不受其影响 */
+    private static final class LeaderPreCallException extends RuntimeException {
+        LeaderPreCallException(RuntimeException cause) {
+            super(cause);
+        }
+    }
+
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
     private final ObjectMapper om;
@@ -66,6 +85,7 @@ public class AiService {
     private final String model;
 
     private final ConcurrentHashMap<String, Set<Integer>> localReadFallback = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<String>> inflight = new ConcurrentHashMap<>();
     private final Object localReadLock = new Object();
     private volatile String localReadDay = "";
 
@@ -115,6 +135,58 @@ public class AiService {
         enforceDailyReadLimit(uid, questionId, role);
 
         // 1) 缓存命中直接返回（关联校验题目未软删且 review_status='ok'，无事务、不占 50 次生成配额）
+        Map<String, Object> firstHit = readExplainCache(questionId, cacheMode);
+        if (firstHit != null) {
+            return firstHit;
+        }
+
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new IllegalStateException("AI 答疑未配置密钥");
+        }
+
+        FlightOutcome outcome = executeSingleFlight(
+                questionId + ":" + cacheMode,
+                uid,
+                () -> {
+                    Map<String, Object> lateHit = readExplainCache(questionId, cacheMode);
+                    return lateHit == null ? null : String.valueOf(lateHit.get("content"));
+                },
+                () -> tx.execute(status -> {
+                    List<Map<String, Object>> rows = isGuide
+                            ? jdbc.queryForList("""
+                                    select stem, option_json
+                                      from t_question
+                                     where id = ? and not deleted and review_status = 'ok'
+                                    """, questionId)
+                            : jdbc.queryForList("""
+                                    select stem, option_json, analysis
+                                      from t_question
+                                     where id = ? and not deleted and review_status = 'ok'
+                                    """, questionId);
+                    if (rows.isEmpty()) {
+                        throw new IllegalArgumentException("题目不存在或已下架");
+                    }
+                    takeQuotaInTx(uid);
+                    Map<String, Object> q = rows.getFirst();
+                    String base = "题干：\n" + q.get("stem")
+                            + "\n\n选项：\n" + (q.get("option_json") == null ? "（无）" : q.get("option_json"));
+                    if (isGuide) {
+                        return base;
+                    }
+                    return base + "\n\n官方解析：\n" + (q.get("analysis") == null ? "（无）" : q.get("analysis"));
+                }),
+                isGuide ? SYS_GUIDE : SYS_EXPLAIN,
+                (content, usedModel) -> jdbc.update("""
+                        insert into ai_explain_cache (question_id, mode, answer_md, model)
+                        values (?,?,?,?)
+                        on conflict (question_id, mode) do update set answer_md = excluded.answer_md, model = excluded.model
+                        """, questionId, cacheMode, content, usedModel)
+        );
+
+        return Map.of("content", outcome.content(), "cached", outcome.cached(), "model", model);
+    }
+
+    private Map<String, Object> readExplainCache(int questionId, String cacheMode) {
         List<Map<String, Object>> hit = jdbc.queryForList("""
                 select c.answer_md, c.model
                   from ai_explain_cache c
@@ -122,57 +194,16 @@ public class AiService {
                  where c.question_id = ? and c.mode = ?
                    and not q.deleted and q.review_status = 'ok'
                 """, questionId, cacheMode);
-        if (!hit.isEmpty()) {
-            Object cachedContent = hit.getFirst().get("answer_md");
-            Object cachedModel = hit.getFirst().get("model");
-            return Map.of(
-                    "content", cachedContent == null ? "" : cachedContent,
-                    "cached", true,
-                    "model", cachedModel == null ? model : cachedModel
-            );
+        if (hit.isEmpty()) {
+            return null;
         }
-
-        if (apiKey == null || apiKey.isBlank()) {
-            throw new IllegalStateException("AI 答疑未配置密钥");
-        }
-
-        // 2) 短事务：查可练题 + 扣减生成配额，立即释放数据库连接
-        String userPrompt = tx.execute(status -> {
-            List<Map<String, Object>> rows = isGuide
-                    ? jdbc.queryForList("""
-                            select stem, option_json
-                              from t_question
-                             where id = ? and not deleted and review_status = 'ok'
-                            """, questionId)
-                    : jdbc.queryForList("""
-                            select stem, option_json, analysis
-                              from t_question
-                             where id = ? and not deleted and review_status = 'ok'
-                            """, questionId);
-            if (rows.isEmpty()) {
-                throw new IllegalArgumentException("题目不存在或已下架");
-            }
-            takeQuotaInTx(uid);
-            Map<String, Object> q = rows.getFirst();
-            String base = "题干：\n" + q.get("stem")
-                    + "\n\n选项：\n" + (q.get("option_json") == null ? "（无）" : q.get("option_json"));
-            if (isGuide) {
-                return base;
-            }
-            return base + "\n\n官方解析：\n" + (q.get("analysis") == null ? "（无）" : q.get("analysis"));
-        });
-
-        // 3) 事务外调用外部模型（最长 60s），不占用数据库连接池
-        String content = callModel(isGuide ? SYS_GUIDE : SYS_EXPLAIN, userPrompt);
-
-        // 4) 单条自动提交写缓存
-        jdbc.update("""
-                insert into ai_explain_cache (question_id, mode, answer_md, model)
-                values (?,?,?,?)
-                on conflict (question_id, mode) do update set answer_md = excluded.answer_md, model = excluded.model
-                """, questionId, cacheMode, content, model);
-
-        return Map.of("content", content, "cached", false, "model", model);
+        Object cachedContent = hit.getFirst().get("answer_md");
+        Object cachedModel = hit.getFirst().get("model");
+        return Map.of(
+                "content", cachedContent == null ? "" : cachedContent,
+                "cached", true,
+                "model", cachedModel == null ? model : cachedModel
+        );
     }
 
     private static final String SYS_VARIANT = """
@@ -189,6 +220,44 @@ public class AiService {
         requireAnsweredOrWrong(uid, questionId, role, "请先作答本题后再生成变式题");
         enforceDailyReadLimit(uid, questionId, role);
 
+        String firstHit = readVariantCache(questionId);
+        if (firstHit != null) {
+            return Map.of("content", firstHit, "cached", true);
+        }
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new IllegalStateException("AI 未配置密钥");
+        }
+
+        FlightOutcome outcome = executeSingleFlight(
+                questionId + ":variant",
+                uid,
+                () -> readVariantCache(questionId),
+                () -> tx.execute(status -> {
+                    List<Map<String, Object>> rows = jdbc.queryForList("""
+                            select stem, option_json, analysis, correct
+                              from t_question
+                             where id = ? and not deleted and review_status = 'ok'
+                            """, questionId);
+                    if (rows.isEmpty()) {
+                        throw new IllegalArgumentException("题目不存在或已下架");
+                    }
+                    takeQuotaInTx(uid);
+                    Map<String, Object> q = rows.getFirst();
+                    return "原题：\n" + q.get("stem")
+                            + "\n选项：" + (q.get("option_json") == null ? "（无）" : q.get("option_json"))
+                            + "\n答案：" + q.get("correct")
+                            + "\n解析：" + (q.get("analysis") == null ? "（无）" : q.get("analysis"));
+                }),
+                SYS_VARIANT,
+                (content, usedModel) -> jdbc.update("""
+                        insert into ai_explain_cache (question_id, mode, answer_md, model) values (?, 'variant', ?, ?)
+                        on conflict (question_id, mode) do update set answer_md = excluded.answer_md, model = excluded.model
+                        """, questionId, content, usedModel)
+        );
+        return Map.of("content", outcome.content(), "cached", outcome.cached());
+    }
+
+    private String readVariantCache(int questionId) {
         List<Map<String, Object>> hit = jdbc.queryForList("""
                 select c.answer_md
                   from ai_explain_cache c
@@ -196,41 +265,110 @@ public class AiService {
                  where c.question_id = ? and c.mode = 'variant'
                    and not q.deleted and q.review_status = 'ok'
                 """, questionId);
-        if (!hit.isEmpty()) {
-            return Map.of("content", hit.get(0).get("answer_md"), "cached", true);
+        if (hit.isEmpty()) {
+            return null;
         }
-        if (apiKey == null || apiKey.isBlank()) {
-            throw new IllegalStateException("AI 未配置密钥");
-        }
+        Object md = hit.getFirst().get("answer_md");
+        return md == null ? "" : md.toString();
+    }
 
-        String userPrompt = tx.execute(status -> {
-            List<Map<String, Object>> rows = jdbc.queryForList("""
-                    select stem, option_json, analysis, correct
-                      from t_question
-                     where id = ? and not deleted and review_status = 'ok'
-                    """, questionId);
-            if (rows.isEmpty()) {
-                throw new IllegalArgumentException("题目不存在或已下架");
+    /**
+     * 合并同题同模式并发生成请求：
+     * - Leader 在短事务内扣减配额后调外部模型，若模型调用失败自动退回该次配额；
+     * - Follower 复用在途结果避免缓存击穿；若 Leader 在扣配额阶段因个人额度耗尽退出，Follower 自动接棒。
+     */
+    private FlightOutcome executeSingleFlight(String flightKey,
+                                              UUID uid,
+                                              Supplier<String> cacheRecheck,
+                                              Supplier<String> preCallInTx,
+                                              String systemPrompt,
+                                              BiConsumer<String, String> cacheWriter) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            AtomicBoolean isLeader = new AtomicBoolean(false);
+            CompletableFuture<String> future = inflight.computeIfAbsent(flightKey, k -> {
+                isLeader.set(true);
+                return new CompletableFuture<>();
+            });
+
+            if (isLeader.get()) {
+                try {
+                    String lateHit = cacheRecheck.get();
+                    if (lateHit != null) {
+                        inflight.remove(flightKey, future);
+                        future.complete(lateHit);
+                        return new FlightOutcome(lateHit, true);
+                    }
+                    String userPrompt;
+                    try {
+                        userPrompt = preCallInTx.get();
+                    } catch (RuntimeException preEx) {
+                        // 先从 inflight 移除再唤醒 Follower，确保 Follower 重试时创建新 Flight 而非复读同一个失败 Future
+                        inflight.remove(flightKey, future);
+                        future.completeExceptionally(new LeaderPreCallException(preEx));
+                        throw preEx;
+                    }
+                    String content;
+                    try {
+                        content = callModel(systemPrompt, userPrompt);
+                    } catch (RuntimeException modelEx) {
+                        refundQuotaSafely(uid);
+                        inflight.remove(flightKey, future);
+                        future.completeExceptionally(modelEx);
+                        throw modelEx;
+                    }
+                    try {
+                        cacheWriter.accept(content, model);
+                    } catch (Exception cacheEx) {
+                        log.warn("写入 AI 缓存表异常，不影响本次响应返回 [key={}]: {}", flightKey, cacheEx.getMessage());
+                    }
+                    inflight.remove(flightKey, future);
+                    future.complete(content);
+                    return new FlightOutcome(content, false);
+                } catch (RuntimeException e) {
+                    inflight.remove(flightKey, future);
+                    if (!future.isDone()) {
+                        future.completeExceptionally(e);
+                    }
+                    throw e;
+                } finally {
+                    inflight.remove(flightKey, future);
+                }
             }
-            takeQuotaInTx(uid);
-            Map<String, Object> q = rows.getFirst();
-            return "原题：\n" + q.get("stem")
-                    + "\n选项：" + (q.get("option_json") == null ? "（无）" : q.get("option_json"))
-                    + "\n答案：" + q.get("correct")
-                    + "\n解析：" + (q.get("analysis") == null ? "（无）" : q.get("analysis"));
-        });
 
-        String content = callModel(SYS_VARIANT, userPrompt);
-        jdbc.update("""
-                insert into ai_explain_cache (question_id, mode, answer_md, model) values (?, 'variant', ?, ?)
-                on conflict (question_id, mode) do update set answer_md = excluded.answer_md, model = excluded.model
-                """, questionId, content, model);
-        return Map.of("content", content, "cached", false);
+            try {
+                String shared = future.get(65, TimeUnit.SECONDS);
+                return new FlightOutcome(shared, true);
+            } catch (ExecutionException ee) {
+                Throwable cause = ee.getCause();
+                if (cause instanceof LeaderPreCallException) {
+                    continue;
+                }
+                if (cause instanceof RuntimeException re) {
+                    throw re;
+                }
+                throw new IllegalStateException("AI 服务暂时不可用，请稍后重试");
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("AI 请求已中断，请重试");
+            } catch (TimeoutException te) {
+                throw new IllegalStateException("AI 服务响应超时，请稍后重试");
+            }
+        }
+        throw new IllegalStateException("AI 服务繁忙，请稍后重试");
     }
 
     private String queryUserRole(UUID uid) {
         if (uid == null) {
             throw new IllegalStateException("未登录");
+        }
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && uid.equals(auth.getPrincipal()) && auth.getAuthorities() != null && !auth.getAuthorities().isEmpty()) {
+            for (GrantedAuthority ga : auth.getAuthorities()) {
+                String name = ga.getAuthority();
+                if ("ROLE_ADMIN".equals(name)) return "admin";
+                if ("ROLE_UNLIMITED".equals(name)) return "unlimited";
+            }
+            return "user";
         }
         List<Map<String, Object>> rows = jdbc.queryForList("select role from profiles where id = ?", uid);
         Object role = rows.isEmpty() ? null : rows.getFirst().get("role");
@@ -346,7 +484,13 @@ public class AiService {
             return null;
         });
 
-        String content = callModel(SYS_WEEKLY, prompt);
+        String content;
+        try {
+            content = callModel(SYS_WEEKLY, prompt);
+        } catch (RuntimeException e) {
+            refundQuotaSafely(uid);
+            throw e;
+        }
         writeWeeklyCache(cacheKey, content);
         return Map.of("content", content, "count", wrongs.size(), "cached", false);
     }
@@ -390,6 +534,19 @@ public class AiService {
                 throw new IllegalStateException("今日 AI 次数已用完（50 次/天）");
             }
             throw e;
+        }
+    }
+
+    /** 上游模型调用失败后补偿退回当日 1 次配额（静默容错，不掩盖原始上游错误） */
+    private void refundQuotaSafely(UUID uid) {
+        try {
+            tx.execute(status -> {
+                jdbc.queryForObject("select set_config('request.jwt.claim.sub', ?, true)", String.class, uid.toString());
+                jdbc.queryForObject("select ai_quota_refund()", Integer.class);
+                return null;
+            });
+        } catch (Exception e) {
+            log.warn("补偿退还 AI 配额失败 (uid={}): {}", uid, e.getMessage());
         }
     }
 

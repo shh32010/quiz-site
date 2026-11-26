@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 真题卷列表
-import { buildPaperListJsonLd } from '~/utils/seo'
+import { buildPaperListJsonLd, toSafeJsonLd } from '~/utils/seo'
 
 interface Paper {
   id: number
@@ -18,7 +18,7 @@ const { data } = await useFetch<Paper[]>('/api/papers')
 useHead(() => ({
   title: '历年真题 · 专转本计算机刷题',
   script: data.value?.length
-    ? [{ type: 'application/ld+json', innerHTML: JSON.stringify(buildPaperListJsonLd(data.value)) }]
+    ? [{ type: 'application/ld+json', innerHTML: toSafeJsonLd(buildPaperListJsonLd(data.value)) }]
     : [],
 }))
 </script>

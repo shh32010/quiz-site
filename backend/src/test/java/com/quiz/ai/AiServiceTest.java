@@ -294,5 +294,143 @@ class AiServiceTest {
                 .hasMessage("AI 服务暂时不可用，请稍后重试")
                 .hasMessageNotContaining("127.0.0.1")
                 .hasMessageNotContaining("secret");
+        // 上游调用失败时必须退还已预扣的 1 次当日配额
+        verify(jdbc).queryForObject("select ai_quota_refund()", Integer.class);
+    }
+
+    @Test
+    void singleFlightCoalescesConcurrentRequestsForSameUncachedQuestion() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        TransactionTemplate tx = recordingTx(new AtomicBoolean(false));
+        StringRedisTemplate redis = scriptableRedis();
+        UUID uid1 = UUID.randomUUID();
+        UUID uid2 = UUID.randomUUID();
+
+        stubRegularAnsweredUser(jdbc, uid1, 2001, true);
+        stubRegularAnsweredUser(jdbc, uid2, 2001, true);
+        java.util.concurrent.CountDownLatch followerCheckedCache = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger cacheReads = new java.util.concurrent.atomic.AtomicInteger(0);
+        when(jdbc.queryForList(contains("from ai_explain_cache"), eq(2001), eq("explain")))
+                .thenAnswer(inv -> {
+                    // Leader 首次查 + Leader double-check 共 2 次；第 3 次说明 Follower 已进入缓存未命中路径即将挂载到 inflight
+                    if (cacheReads.incrementAndGet() >= 3) {
+                        followerCheckedCache.countDown();
+                    }
+                    return List.of();
+                });
+        when(jdbc.queryForList(contains("review_status = 'ok'"), eq(2001)))
+                .thenReturn(List.of(Map.of("stem", "并发题干", "option_json", "{}", "analysis", "解析")));
+        when(jdbc.queryForObject(startsWith("select set_config"), eq(String.class), anyString()))
+                .thenReturn("");
+        when(jdbc.queryForObject("select ai_quota_take(50)", Integer.class)).thenReturn(1);
+
+        java.util.concurrent.CountDownLatch modelEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseModel = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger modelCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        AiService service = new AiService(jdbc, tx, new ObjectMapper(), redis,
+                "https://api.deepseek.com", "test-key", "deepseek-chat") {
+            @Override
+            protected String callModel(String system, String user) {
+                modelCalls.incrementAndGet();
+                modelEntered.countDown();
+                try {
+                    releaseModel.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return "合并生成的讲解";
+            }
+        };
+
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var f1 = pool.submit(() -> service.explain(uid1, 2001, "explain"));
+            assertThat(modelEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            var f2 = pool.submit(() -> service.explain(uid2, 2001, "explain"));
+            assertThat(followerCheckedCache.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            // 让出一次调度使 f2 完成 inflight.computeIfAbsent 挂载到 future.get
+            Thread.yield();
+            releaseModel.countDown();
+
+            Map<String, Object> r1 = f1.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            Map<String, Object> r2 = f2.get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+            assertThat(r1.get("content")).isEqualTo("合并生成的讲解");
+            assertThat(r2.get("content")).isEqualTo("合并生成的讲解");
+            // 两个并发请求仅触发 1 次模型调用与 1 次配额扣减
+            assertThat(modelCalls.get()).isEqualTo(1);
+            verify(jdbc, times(1)).queryForObject("select ai_quota_take(50)", Integer.class);
+        }
+    }
+
+    @Test
+    void singleFlightAllowsFollowerToTakeOverWhenLeaderFailsPersonalQuota() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UUID exhaustedUser = UUID.randomUUID();
+        UUID normalUser = UUID.randomUUID();
+
+        java.util.concurrent.CountDownLatch leaderEnteredTx = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch allowLeaderFail = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch followerReady = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger cacheReads = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        TransactionTemplate tx = mock(TransactionTemplate.class);
+        when(tx.execute(any())).thenAnswer(inv -> {
+            TransactionCallback<?> cb = inv.getArgument(0);
+            return cb.doInTransaction(mock(TransactionStatus.class));
+        });
+
+        StringRedisTemplate redis = scriptableRedis();
+        stubRegularAnsweredUser(jdbc, exhaustedUser, 2002, true);
+        stubRegularAnsweredUser(jdbc, normalUser, 2002, true);
+        when(jdbc.queryForList(contains("from ai_explain_cache"), eq(2002), eq("explain")))
+                .thenAnswer(inv -> {
+                    if (cacheReads.incrementAndGet() == 3) {
+                        followerReady.countDown();
+                    }
+                    return List.of();
+                });
+        when(jdbc.queryForList(contains("review_status = 'ok'"), eq(2002)))
+                .thenReturn(List.of(Map.of("stem", "接棒题干", "option_json", "{}", "analysis", "解析")));
+
+        java.util.concurrent.atomic.AtomicReference<String> currentTxUid = new java.util.concurrent.atomic.AtomicReference<>("");
+        when(jdbc.queryForObject(startsWith("select set_config"), eq(String.class), anyString()))
+                .thenAnswer(inv -> {
+                    String u = inv.getArgument(2);
+                    currentTxUid.set(u);
+                    return "";
+                });
+        when(jdbc.queryForObject("select ai_quota_take(50)", Integer.class)).thenAnswer(inv -> {
+            if (exhaustedUser.toString().equals(currentTxUid.get())) {
+                leaderEnteredTx.countDown();
+                allowLeaderFail.await(3, java.util.concurrent.TimeUnit.SECONDS);
+                throw new org.springframework.dao.DataIntegrityViolationException("今日 AI 答疑次数已达上限（50 次/天）");
+            }
+            return 1;
+        });
+
+        AiService service = new AiService(jdbc, tx, new ObjectMapper(), redis,
+                "https://api.deepseek.com", "test-key", "deepseek-chat") {
+            @Override
+            protected String callModel(String system, String user) {
+                return "接棒成功生成的讲解";
+            }
+        };
+
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var fLeader = pool.submit(() -> service.explain(exhaustedUser, 2002, "explain"));
+            assertThat(leaderEnteredTx.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+            var fFollower = pool.submit(() -> service.explain(normalUser, 2002, "explain"));
+            assertThat(followerReady.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            Thread.yield();
+            allowLeaderFail.countDown();
+
+            assertThatThrownBy(() -> fLeader.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("50 次/天");
+            Map<String, Object> followerRes = fFollower.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(followerRes.get("content")).isEqualTo("接棒成功生成的讲解");
+        }
     }
 }

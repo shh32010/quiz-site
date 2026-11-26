@@ -25,6 +25,8 @@ const FORMULA_RE = /\$([^$\n]{1,300})\$/g
 export function renderMathText(text?: string | null): string {
   const cleaned = formatText(text)
   if (!cleaned) return ''
+  // 98% 的题干与选项不含 $ 公式，直接走纯文本转义快路径，免跑正则
+  if (!cleaned.includes('$')) return escapeHtml(cleaned)
   const src = cleaned.replace(/\\\$/g, PLACEHOLDER)
   let out = ''
   let last = 0

@@ -1,9 +1,15 @@
 package com.quiz.auth;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -14,6 +20,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Executor;
+import java.util.function.Supplier;
 
 /**
  * 邮箱归属验证：一次性令牌（存 SHA-256，24 小时有效）。
@@ -22,41 +30,109 @@ import java.util.UUID;
 @Service
 public class EmailVerificationService {
 
+    private static final Logger log = LoggerFactory.getLogger(EmailVerificationService.class);
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final int TOKEN_HOURS = 24;
 
+    private record IssuedToken(String raw, String hash) {}
+
     private final JdbcTemplate jdbc;
     private final MailService mail;
+    private final TransactionTemplate tx;
+    private final Executor mailExecutor;
 
     public EmailVerificationService(JdbcTemplate jdbc, MailService mail) {
-        this.jdbc = jdbc;
-        this.mail = mail;
+        this(jdbc, mail, null, Runnable::run);
     }
 
-    /** 生成令牌并发送验证邮件；返回 false 表示冷却中、未配置或发送失败 */
+    @Autowired
+    public EmailVerificationService(JdbcTemplate jdbc,
+                                    MailService mail,
+                                    @Nullable TransactionTemplate tx,
+                                    @Qualifier("mailExecutor") Executor mailExecutor) {
+        this.jdbc = jdbc;
+        this.mail = mail;
+        this.tx = tx;
+        this.mailExecutor = mailExecutor;
+    }
+
+    /** 生成令牌并异步发送验证邮件；返回 false 表示冷却中或邮件服务未配置 */
     public boolean send(UUID profileId, String email, String nickname) {
+        return dispatchVerification(profileId, email, nickname, false);
+    }
+
+    private boolean dispatchVerification(UUID profileId, String email, String nickname, boolean throwOnCooldown) {
         if (email == null || email.isBlank()) {
             return false;
         }
-        // 同一用户 60 秒内只发一封，防止绑定/注册接口被用来轰炸邮箱
-        Integer recent = jdbc.queryForObject("""
-                select count(*) from email_verification_token
-                 where profile_id = ? and created_at > now() - interval '60 seconds'
-                """, Integer.class, profileId);
-        if (recent != null && recent > 0) {
+        IssuedToken issued = inTx(() -> {
+            // 用户级事务互斥锁，防止并发请求同时越过 60 秒冷却互踩旧令牌
+            jdbc.queryForList("select pg_advisory_xact_lock(hashtextextended('email_verify:' || ?, 0))",
+                    profileId.toString());
+            Integer recent = jdbc.queryForObject("""
+                    select count(*) from email_verification_token
+                     where profile_id = ? and created_at > now() - interval '60 seconds'
+                    """, Integer.class, profileId);
+            if (recent != null && recent > 0) {
+                if (throwOnCooldown) {
+                    throw new IllegalStateException("验证邮件发送过于频繁，请稍后再试");
+                }
+                return null;
+            }
+            if (!mail.enabled()) {
+                return null;
+            }
+            // 同一用户未使用的旧令牌作废（7 天前过期记录由 ExpiredDataCleanupTask 定时后台清理）
+            jdbc.update("update email_verification_token set used_at = now() where profile_id = ? and used_at is null", profileId);
+
+            String raw = newToken();
+            String hash = sha256(raw);
+            jdbc.update("""
+                    insert into email_verification_token(profile_id, token_hash, email, expires_at)
+                    values (?, ?, ?, now() + interval '%d hours')
+                    """.formatted(TOKEN_HOURS), profileId, hash, email);
+            return new IssuedToken(raw, hash);
+        });
+
+        if (issued == null) {
             return false;
         }
 
-        // 同一用户未使用的旧令牌作废（7 天前过期记录由 ExpiredDataCleanupTask 定时后台清理）
-        jdbc.update("update email_verification_token set used_at = now() where profile_id = ? and used_at is null", profileId);
+        // SMTP 发信置于受管虚拟线程异步执行，不阻塞 HTTP 请求线程与数据库连接；失败时释放 60s 冷却锁
+        mailExecutor.execute(() -> {
+            boolean ok = false;
+            try {
+                ok = mail.sendVerificationLink(email, nickname, issued.raw());
+            } catch (Exception e) {
+                log.warn("异步发送邮箱验证邮件异常: {}", e.getMessage());
+            }
+            if (!ok) {
+                releaseTokenCooldown(issued.hash());
+            }
+        });
+        return true;
+    }
 
-        String raw = newToken();
-        jdbc.update("""
-                insert into email_verification_token(profile_id, token_hash, email, expires_at)
-                values (?, ?, ?, now() + interval '%d hours')
-                """.formatted(TOKEN_HOURS), profileId, sha256(raw), email);
-        // SMTP 调用放在事务外，避免慢邮件长时间占用数据库连接
-        return mail.sendVerificationLink(email, nickname, raw);
+    private void releaseTokenCooldown(String tokenHash) {
+        try {
+            // 作废失败令牌并将冷却剩余窗口缩短为 10 秒（60s - 50s），兼顾快速重试与 SMTP 持续故障期的防穿透退避
+            jdbc.update("""
+                    update email_verification_token
+                       set used_at = now(),
+                           expires_at = now(),
+                           created_at = now() - interval '50 seconds'
+                     where token_hash = ?
+                    """, tokenHash);
+        } catch (Exception e) {
+            log.warn("释放邮箱验证冷却记录失败: {}", e.getMessage());
+        }
+    }
+
+    private <T> T inTx(Supplier<T> action) {
+        if (tx == null) {
+            return action.get();
+        }
+        return tx.execute(status -> action.get());
     }
 
     /** 作废当前用户未使用的验证令牌（解绑/撤回邮箱时调用） */
@@ -86,16 +162,8 @@ public class EmailVerificationService {
             throw new IllegalArgumentException("当前邮箱已验证或未设置邮箱");
         }
 
-        Integer recent = jdbc.queryForObject("""
-                select count(*) from email_verification_token
-                 where profile_id = ? and created_at > now() - interval '60 seconds'
-                """, Integer.class, profileId);
-        if (recent != null && recent > 0) {
-            throw new IllegalStateException("验证邮件发送过于频繁，请稍后再试");
-        }
-
         String username = row.get("username") == null ? null : row.get("username").toString();
-        return send(profileId, target, username);
+        return dispatchVerification(profileId, target, username, true);
     }
 
     /** 消费令牌并把邮箱写入 profiles；返回验证通过的邮箱 */

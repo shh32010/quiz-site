@@ -1,7 +1,11 @@
 package com.quiz.announcement;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -25,10 +29,11 @@ public class AnnouncementController {
     /** 内存缓存 60 秒过期，保证运维直改 SQL 发布公告后也能自动生效 */
     private static final long CACHE_TTL_MS = 60_000L;
 
+    private record CachedEntry(Map<String, Object> data, long cachedAt) {}
+
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
-    private volatile Map<String, Object> cached;
-    private volatile long cachedAt;
+    private volatile CachedEntry cache;
 
     public AnnouncementController(JdbcTemplate jdbc, ObjectMapper mapper) {
         this.jdbc = jdbc;
@@ -37,15 +42,15 @@ public class AnnouncementController {
 
     /** 仅测试用：强制内存缓存过期 */
     void expireCacheForTest() {
-        this.cachedAt = 0L;
+        this.cache = null;
     }
 
     /** 公开获取当前站内公告 */
     @GetMapping("/api/announcement")
     public Map<String, Object> getAnnouncement() {
-        Map<String, Object> local = cached;
-        if (local != null && (System.currentTimeMillis() - cachedAt) < CACHE_TTL_MS) {
-            return local;
+        CachedEntry local = cache;
+        if (local != null && (System.currentTimeMillis() - local.cachedAt()) < CACHE_TTL_MS) {
+            return local.data();
         }
         try {
             List<Map<String, Object>> rows = jdbc.queryForList("""
@@ -64,8 +69,7 @@ public class AnnouncementController {
                 out.put("footnote", String.valueOf(r.getOrDefault("footnote", "")));
                 out.put("items", parseList(String.valueOf(r.getOrDefault("itemsJson", "[]"))));
                 out.put("history", parseList(String.valueOf(r.getOrDefault("historyJson", "[]"))));
-                cached = out;
-                cachedAt = System.currentTimeMillis();
+                cache = new CachedEntry(out, System.currentTimeMillis());
                 return out;
             }
         } catch (Exception e) {
@@ -74,41 +78,52 @@ public class AnnouncementController {
         return defaultAnnouncement();
     }
 
+    public record AnnouncementUpdateReq(
+            @NotBlank(message = "公告版本号与标题不能为空") @Size(max = 64, message = "公告版本号过长") String version,
+            @NotBlank(message = "公告版本号与标题不能为空") @Size(max = 255, message = "公告标题过长") String title,
+            @Size(max = 1000, message = "公告副标题过长") String subtitle,
+            @Size(max = 64, message = "公告日期过长") String date,
+            @Size(max = 2000, message = "公告底部说明过长") String footnote,
+            List<Map<String, Object>> items,
+            List<Map<String, Object>> history
+    ) {}
+
     /** 管理端在线保存站内公告（无需重新发版） */
     @PutMapping("/api/admin/announcement")
-    public Map<String, Object> updateAnnouncement(@RequestBody Map<String, Object> body) {
-        String version = trim(body == null ? null : body.get("version"));
-        String title = trim(body == null ? null : body.get("title"));
+    public Map<String, Object> updateAnnouncement(@Valid @RequestBody AnnouncementUpdateReq req) {
+        String version = trim(req == null ? null : req.version());
+        String title = trim(req == null ? null : req.title());
         if (version.isEmpty() || title.isEmpty()) {
             throw new IllegalArgumentException("公告版本号与标题不能为空");
         }
-        String subtitle = trim(body.get("subtitle"));
-        String date = trim(body.get("date"));
-        String footnote = trim(body.get("footnote"));
-        Object itemsObj = body.get("items") instanceof List<?> list ? list : List.of();
-        Object historyObj = body.get("history") instanceof List<?> list ? list : List.of();
+        String subtitle = trim(req.subtitle());
+        String date = trim(req.date());
+        String footnote = trim(req.footnote());
+        List<Map<String, Object>> itemsObj = req.items() == null ? List.of() : req.items();
+        List<Map<String, Object>> historyObj = req.history() == null ? List.of() : req.history();
 
+        String itemsJson;
+        String historyJson;
         try {
-            String itemsJson = mapper.writeValueAsString(itemsObj);
-            String historyJson = mapper.writeValueAsString(historyObj);
-            jdbc.update("""
-                    insert into site_announcement (id, version, title, subtitle, date_label, footnote, items_json, history_json, updated_at)
-                    values (1, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, now())
-                    on conflict (id) do update set
-                      version = excluded.version,
-                      title = excluded.title,
-                      subtitle = excluded.subtitle,
-                      date_label = excluded.date_label,
-                      footnote = excluded.footnote,
-                      items_json = excluded.items_json,
-                      history_json = excluded.history_json,
-                      updated_at = now()
-                    """, version, title, subtitle, date, footnote, itemsJson, historyJson);
-        } catch (IllegalArgumentException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IllegalStateException("保存公告失败：" + e.getMessage());
+            itemsJson = mapper.writeValueAsString(itemsObj);
+            historyJson = mapper.writeValueAsString(historyObj);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("公告内容格式不合法");
         }
+
+        jdbc.update("""
+                insert into site_announcement (id, version, title, subtitle, date_label, footnote, items_json, history_json, updated_at)
+                values (1, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, now())
+                on conflict (id) do update set
+                  version = excluded.version,
+                  title = excluded.title,
+                  subtitle = excluded.subtitle,
+                  date_label = excluded.date_label,
+                  footnote = excluded.footnote,
+                  items_json = excluded.items_json,
+                  history_json = excluded.history_json,
+                  updated_at = now()
+                """, version, title, subtitle, date, footnote, itemsJson, historyJson);
 
         Map<String, Object> updated = new LinkedHashMap<>();
         updated.put("version", version);
@@ -118,8 +133,7 @@ public class AnnouncementController {
         updated.put("footnote", footnote);
         updated.put("items", itemsObj);
         updated.put("history", historyObj);
-        cached = updated;
-        cachedAt = System.currentTimeMillis();
+        cache = new CachedEntry(updated, System.currentTimeMillis());
         return updated;
     }
 

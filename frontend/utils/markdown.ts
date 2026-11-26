@@ -1,5 +1,3 @@
-import { marked } from 'marked'
-
 function escapeHtml(text: string): string {
   return (text ?? '')
     .replace(/&/g, '&amp;')
@@ -30,49 +28,90 @@ function sanitizeUrl(raw: string | null | undefined, fallback: string): string {
     .replace(/[\u0000-\u0020]+/g, '')
     .toLowerCase()
 
-  // 允许单斜杠站内路径、锚点、相对路径；禁止协议相对 // 与非白名单 scheme
-  if (decoded.startsWith('//')) return fallback
+  // 允许单斜杠站内路径、锚点、相对路径；禁止正反斜杠协议相对 // 或 \\ 与非白名单 scheme
+  if (/^[/\\]{2}/.test(decoded)) return fallback
   if (/^[a-z][a-z0-9+.-]*:/.test(decoded)) {
     if (!/^(https?:|mailto:)/.test(decoded)) return fallback
   }
   return value
 }
 
-/** 搜索关键词高亮（先转义 HTML，避免把用户输入当标签） */
+/** 搜索关键词高亮（在原始文本上定位关键词并对各段分别转义 HTML，防止劈裂 &lt; 等实体且支持搜含符号关键词） */
 export function highlightText(text: string, keyword: string): string {
-  const safe = escapeHtml(text)
+  const raw = text ?? ''
   const kw = (keyword ?? '').trim()
-  if (!kw) return safe
-  const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return safe.replace(new RegExp(escaped, 'gi'), match =>
-    `<mark style="background:rgb(var(--warn-bg));color:inherit;border-radius:2px;padding:0 2px">${match}</mark>`)
+  if (!kw) return escapeHtml(raw)
+  const escapedKw = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(escapedKw, 'gi')
+  let out = ''
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = re.exec(raw)) !== null) {
+    out += escapeHtml(raw.slice(last, m.index))
+    out += `<mark style="background:rgb(var(--warn-bg));color:inherit;border-radius:2px;padding:0 2px">${escapeHtml(m[0])}</mark>`
+    last = m.index + m[0].length
+  }
+  out += escapeHtml(raw.slice(last))
+  return out
+}
+
+function renderInlineSafe(line: string): string {
+  const codeTokens: string[] = []
+  let out = line.replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = codeTokens.push(`<code>${escapeHtml(code)}</code>`) - 1
+    return `\u0000CODE_${idx}\u0000`
+  })
+  const mediaTokens: string[] = []
+  out = out.replace(/!\[([^\]]*)\]\(([^)]*)\)/g, (_, alt, rawHref) => {
+    const safeSrc = sanitizeUrl(rawHref, '')
+    const rendered = safeSrc
+      ? `<img src="${escapeAttr(safeSrc)}" alt="${escapeAttr(alt ?? '')}">`
+      : escapeHtml(alt ?? '')
+    const idx = mediaTokens.push(rendered) - 1
+    return `\u0000MEDIA_${idx}\u0000`
+  })
+  out = out.replace(/\[([^\]]+)\]\(([^)]*)\)/g, (_, label, rawHref) => {
+    const safeHref = sanitizeUrl(rawHref, '#')
+    const rendered = `<a href="${escapeAttr(safeHref)}">${escapeHtml(label)}</a>`
+    const idx = mediaTokens.push(rendered) - 1
+    return `\u0000MEDIA_${idx}\u0000`
+  })
+  out = escapeHtml(out)
+  out = out.replace(/\u0000MEDIA_(\d+)\u0000/g, (_, i) => mediaTokens[Number(i)] ?? '')
+  out = out.replace(/\u0000CODE_(\d+)\u0000/g, (_, i) => codeTokens[Number(i)] ?? '')
+  return out
 }
 
 /**
- * 知识点 Markdown 渲染：用 renderer 转义原始 HTML，并对链接/图片执行协议白名单消毒；
- * 避免先把代码块里的 `<stdio.h>` 转成 `&lt;` 后被 marked 再转义一次；表格外层支持横向滚动。
+ * 轻量零依赖安全 Markdown 渲染（兼容旧版工具契约）：
+ * 转义全部原始 HTML，代码块内容只转义一次，链接与图片严格执行协议白名单消毒。
  */
 export function renderMarkdown(text: string): string {
-  const renderer = new marked.Renderer()
-  renderer.html = ({ text: raw }) => escapeHtml(raw)
-  renderer.link = function ({ href, title, tokens }) {
-    const safeHref = sanitizeUrl(href, '#')
-    const label = this.parser.parseInline(tokens)
-    const titleAttr = title ? ` title="${escapeAttr(title)}"` : ''
-    return `<a href="${escapeAttr(safeHref)}"${titleAttr}>${label}</a>`
+  const raw = (text ?? '').replace(/\r\n?/g, '\n')
+  if (!raw.trim()) return ''
+
+  const blocks: string[] = []
+  const fenceRe = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = fenceRe.exec(raw)) !== null) {
+    const before = raw.slice(last, m.index).trim()
+    if (before) {
+      for (const p of before.split(/\n{2,}/)) {
+        blocks.push(`<p>${p.split('\n').map(renderInlineSafe).join('<br>')}</p>`)
+      }
+    }
+    const lang = m[1] ? ` class="language-${escapeAttr(m[1])}"` : ''
+    blocks.push(`<pre><code${lang}>${escapeHtml(m[2])}</code></pre>`)
+    last = m.index + m[0].length
   }
-  renderer.image = function ({ href, title, text: alt }) {
-    const safeSrc = sanitizeUrl(href, '')
-    if (!safeSrc) return escapeHtml(alt ?? '')
-    const titleAttr = title ? ` title="${escapeAttr(title)}"` : ''
-    return `<img src="${escapeAttr(safeSrc)}" alt="${escapeAttr(alt ?? '')}"${titleAttr}>`
+  const rest = raw.slice(last).trim()
+  if (rest) {
+    for (const p of rest.split(/\n{2,}/)) {
+      blocks.push(`<p>${p.split('\n').map(renderInlineSafe).join('<br>')}</p>`)
+    }
   }
-  const html = marked.parse(text ?? '', {
-    async: false, gfm: true, breaks: true, renderer,
-  }) as string
-  return html
-    .replace(/<table>/g, '<div class="table-wrap"><table>')
-    .replace(/<\/table>/g, '</table></div>')
+  return blocks.join('\n')
 }
 
 /**

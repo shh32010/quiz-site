@@ -300,7 +300,7 @@ export function formatMathExpression(escapedExpr: string): string {
           const textBody = readRawGroup()
           return { html: `<span class="kb-math-text">${textBody}</span>`, nextUnary: false }
         }
-        const entry = MATH_COMMANDS[cmd]
+        const entry = Object.hasOwn(MATH_COMMANDS, cmd) ? MATH_COMMANDS[cmd] : undefined
         if (entry) {
           if (entry.kind === 'sym') return { html: entry.text, nextUnary: false }
           const cls = `kb-math-${entry.kind}`
@@ -498,11 +498,28 @@ export function renderInlineMarkup(text: string, highlightKeyword = ''): string 
 
   const kw = (highlightKeyword ?? '').trim()
   if (kw) {
-    const escaped = escapeHtml(kw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const re = new RegExp(escaped, 'gi')
+    const escapedKw = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const re = new RegExp(escapedKw, 'gi')
     html = html.replace(/(<[^>]+>)|([^<]+)/g, (_m, tag, plain) => {
       if (tag) return tag
-      return String(plain).replace(re, hit => `<mark class="kb-hl">${hit}</mark>`)
+      // 将文本片段还原为原始字符后切分匹配再逐段转义，杜绝搜 lt/gt/amp 劈裂 &lt; 等实体
+      const rawSeg = String(plain)
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, '\'')
+        .replace(/&amp;/g, '&')
+      let out = ''
+      let last = 0
+      let hit: RegExpExecArray | null
+      re.lastIndex = 0
+      while ((hit = re.exec(rawSeg)) !== null) {
+        out += escapeHtml(rawSeg.slice(last, hit.index))
+        out += `<mark class="kb-hl">${escapeHtml(hit[0])}</mark>`
+        last = hit.index + hit[0].length
+      }
+      out += escapeHtml(rawSeg.slice(last))
+      return out
     })
   }
   return html

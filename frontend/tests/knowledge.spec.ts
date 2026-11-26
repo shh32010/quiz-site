@@ -113,6 +113,12 @@ describe('knowledge tree utils', () => {
     const markedHtml = renderInlineMarkup('@@角度与弧度换算（\\(\\pi = 180^\\circ\\)）@@', '弧度')
     expect(markedHtml).toContain('<mark class="kb-hard">角度与<mark class="kb-hl">弧度</mark>换算（<span class="kb-math">π<span class="kb-math-bin">=</span><span class="kb-math-num">180</span>°</span>）</mark>')
     expect(markedHtml).not.toContain('<sup>')
+
+    // 原型链属性名（如 \toString）不误命中 Object.prototype，且搜 lt 不劈裂实体
+    const protoSafe = renderInlineMarkup('头文件 <stdio.h> 与 \\(\\toString\\) alt', 'lt')
+    expect(protoSafe).toContain('&lt;stdio.h&gt;')
+    expect(protoSafe).not.toContain('undefined')
+    expect(protoSafe).toContain('a<mark class="kb-hl">lt</mark>')
   })
 
   it('renderInlineMarkup 公式解析不误伤 shell $、代码反引号、三色标记、搜索高亮与 XSS', () => {

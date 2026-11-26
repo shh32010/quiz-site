@@ -7,6 +7,16 @@ describe('markdown utils', () => {
     expect(html).toContain('&lt;b&gt;')
     expect(html).toContain('<mark')
     expect(html).not.toContain('<b>')
+
+    // 搜索 lt 时不得劈裂 <stdio.h> 转义后的 &lt; 实体，且搜索 <stdio.h> 可直接高亮
+    const entitySafe = highlightText('#include <stdio.h> alt', 'lt')
+    expect(entitySafe).toContain('&lt;stdio.h&gt;')
+    expect(entitySafe).not.toContain('&l<mark')
+    expect(entitySafe).toContain('a<mark')
+
+    const angleHit = highlightText('#include <stdio.h>', '<stdio.h>')
+    expect(angleHit).toContain('<mark')
+    expect(angleHit).toContain('&lt;stdio.h&gt;</mark>')
   })
 
   it('表格文本片段不保留管道和分隔线', () => {

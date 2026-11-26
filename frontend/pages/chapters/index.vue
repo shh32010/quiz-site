@@ -12,12 +12,10 @@ interface Node {
   children: Node[]
 }
 
-const { data: theory } = await useFetch<Node[]>('/api/chapters/tree', {
-  query: { subject: 4 },
-})
-const { data: practical } = await useFetch<Node[]>('/api/chapters/tree', {
-  query: { subject: 5 },
-})
+const [{ data: theory }, { data: practical }] = await Promise.all([
+  useFetch<Node[]>('/api/chapters/tree', { query: { subject: 4 } }),
+  useFetch<Node[]>('/api/chapters/tree', { query: { subject: 5 } }),
+])
 
 const route = useRoute()
 const api = useApi()

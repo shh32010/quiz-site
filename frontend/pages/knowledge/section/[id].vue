@@ -37,10 +37,12 @@ const highlightKeyword = computed(() => String(route.query.hl ?? '').trim())
 let lastProgressSave = 0
 let lastRemoteSync = 0
 
-const { data: tree } = await useFetch<KNode[]>('/api/knowledge/tree')
-const { data: payload, error: loadError } = await useFetch<any>(() => `/api/knowledge/section/${id.value}`, {
-  query: { page: part, size },
-})
+const [{ data: tree }, { data: payload, error: loadError }] = await Promise.all([
+  useFetch<KNode[]>('/api/knowledge/tree'),
+  useFetch<any>(() => `/api/knowledge/section/${id.value}`, {
+    query: { page: part, size },
+  }),
+])
 
 const section = computed<any>(() => payload.value?.section ?? null)
 const entries = computed<KbEntry[]>(() => payload.value?.entries ?? [])
@@ -330,6 +332,9 @@ function resolveLegacyHashInStructuredMode() {
 
 watch(id, () => {
   activeEntryNode.value = null
+  progress.value = 0
+  lastProgressSave = 0
+  lastRemoteSync = 0
   userInteractedSinceMount = false
   mountTimestamp = Date.now()
 })

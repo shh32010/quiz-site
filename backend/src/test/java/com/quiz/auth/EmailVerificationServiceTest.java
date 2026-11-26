@@ -2,6 +2,9 @@ package com.quiz.auth;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
 import java.util.Map;
@@ -65,5 +68,39 @@ class EmailVerificationServiceTest {
         assertThatThrownBy(() -> service.verify("raw-token-stale"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("已失效");
+    }
+
+    @Test
+    void sendAcquiresAdvisoryLockDispatchesAsyncAndReleasesCooldownWhenSmtpFails() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        MailService mail = mock(MailService.class);
+        TransactionTemplate tx = mock(TransactionTemplate.class);
+        when(tx.execute(any())).thenAnswer(inv -> {
+            TransactionCallback<?> cb = inv.getArgument(0);
+            return cb.doInTransaction(mock(TransactionStatus.class));
+        });
+
+        UUID uid = UUID.randomUUID();
+        when(mail.enabled()).thenReturn(true);
+        when(jdbc.queryForObject(contains("from email_verification_token"), eq(Integer.class), eq(uid)))
+                .thenReturn(0);
+        // 模拟 SMTP 发送失败返回 false
+        when(mail.sendVerificationLink(eq("alice@example.com"), eq("alice"), anyString()))
+                .thenReturn(false);
+
+        final Runnable[] asyncTask = new Runnable[1];
+        EmailVerificationService service = new EmailVerificationService(jdbc, mail, tx, task -> asyncTask[0] = task);
+
+        boolean accepted = service.send(uid, "alice@example.com", "alice");
+        assertThat(accepted).isTrue();
+        // 主线程仅提交任务，不同步阻塞在 SMTP
+        verify(jdbc).queryForList(contains("pg_advisory_xact_lock"), eq(uid.toString()));
+        verify(mail, never()).sendVerificationLink(anyString(), anyString(), anyString());
+        assertThat(asyncTask[0]).isNotNull();
+
+        // 异步执行发送失败后，必须作废令牌并将 created_at 回拨以缩短冷却锁
+        asyncTask[0].run();
+        verify(mail, times(1)).sendVerificationLink(eq("alice@example.com"), eq("alice"), anyString());
+        verify(jdbc).update(contains("created_at = now() - interval '50 seconds'"), anyString());
     }
 }

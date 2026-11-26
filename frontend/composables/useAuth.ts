@@ -27,6 +27,7 @@ export function useAuth() {
   /** 切换账号或登出时清理本地阅读进度缓存与内存标记缓存，防止共用设备账号间串数据 */
   function clearUserLocalCache() {
     useUserMarks().clearMarks()
+    useState<boolean>('admin_verified', () => false).value = false
     if (typeof localStorage === 'undefined') return
     try {
       localStorage.removeItem('quiz_learned')

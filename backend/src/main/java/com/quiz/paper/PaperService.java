@@ -39,9 +39,8 @@ public class PaperService {
                 """);
     }
 
-    /** 卷面分节：原卷题数 / 可练题数 / 可练分值 */
-    @Cacheable(value = "paperSections", key = "#paperId")
-    public List<Map<String, Object>> sections(int paperId) {
+    /** 卷面分节：原卷题数 / 可练题数 / 可练分值（由外层 detail 统一走 paperDetail 缓存） */
+    private List<Map<String, Object>> sections(int paperId) {
         return jdbc.queryForList("""
                 select e.section_no            as "sectionNo",
                        max(e.section_name)     as "sectionName",

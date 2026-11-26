@@ -2,11 +2,11 @@
 // 首页：入口导航 + 题库概况
 import { ALL_COURSES as COURSE_META } from '~/utils/constants'
 
-import { buildHomeJsonLd } from '~/utils/seo'
+import { buildHomeJsonLd, toSafeJsonLd } from '~/utils/seo'
 
 useHead({
   title: '专转本计算机刷题',
-  script: [{ type: 'application/ld+json', innerHTML: JSON.stringify(buildHomeJsonLd(COURSE_META)) }],
+  script: [{ type: 'application/ld+json', innerHTML: toSafeJsonLd(buildHomeJsonLd(COURSE_META)) }],
 })
 
 const { loggedIn } = useAuth()
@@ -36,9 +36,11 @@ interface Node {
   children: Node[]
 }
 
-// 一次取回全部章节树（subject=4 理论、subject=5 实操）
-const { data: tree } = await useFetch<Node[]>('/api/chapters/tree')
-const { data: papers } = await useFetch<any[]>('/api/papers')
+// 并行取回全部章节树与历年真题列表，消除 SSR 串行等待
+const [{ data: tree }, { data: papers }] = await Promise.all([
+  useFetch<Node[]>('/api/chapters/tree'),
+  useFetch<any[]>('/api/papers'),
+])
 
 const totalQuestions = computed(() =>
   (tree.value ?? []).reduce((s, n) => s + (n.questionCount ?? 0), 0))

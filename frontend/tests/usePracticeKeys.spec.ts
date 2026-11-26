@@ -89,4 +89,23 @@ describe('usePracticeKeys', () => {
 
     button.remove()
   })
+
+  it('主作答文本域支持 macOS Cmd+Enter (metaKey) 提交，但非文本域放行 Cmd 组合键', () => {
+    const ctx = setup()
+    wrapper = ctx.wrapper
+    const textarea = document.createElement('textarea')
+    textarea.setAttribute('data-practice-answer', 'true')
+    document.body.appendChild(textarea)
+
+    keydown(textarea, { key: 'Enter', metaKey: true })
+    expect(ctx.handlers.onSubmit).toHaveBeenCalledTimes(1)
+
+    // 非文本域按 Cmd+A / Cmd+Enter 等系统或浏览器快捷键不应被刷题组件拦截
+    keydown(window, { key: 'a', metaKey: true })
+    keydown(window, { key: 'Enter', metaKey: true })
+    expect(ctx.handlers.onSelect).not.toHaveBeenCalled()
+    expect(ctx.handlers.onSubmit).toHaveBeenCalledTimes(1)
+
+    textarea.remove()
+  })
 })

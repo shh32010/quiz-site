@@ -83,4 +83,21 @@ class CacheConfigTest {
         assertThatThrownBy(() -> serializer.deserialize(processBuilder))
                 .isInstanceOf(SerializationException.class);
     }
+
+    @Test
+    void cacheErrorHandlerSwallowsRedisFailuresForGracefulDbFallback() {
+        CacheConfig cfg = new CacheConfig();
+        org.springframework.cache.interceptor.CacheErrorHandler handler = cfg.errorHandler();
+        assertThat(handler).isNotNull();
+
+        org.springframework.cache.Cache cache = org.mockito.Mockito.mock(org.springframework.cache.Cache.class);
+        org.mockito.Mockito.when(cache.getName()).thenReturn("chapterTree");
+        RuntimeException redisDown = new RuntimeException("Redis connection refused");
+
+        // 读/写/驱逐/清空异常均不得向上抛出，保证业务自动降级回源 PostgreSQL
+        handler.handleCacheGetError(redisDown, cache, "all");
+        handler.handleCachePutError(redisDown, cache, "all", List.of());
+        handler.handleCacheEvictError(redisDown, cache, "all");
+        handler.handleCacheClearError(redisDown, cache);
+    }
 }

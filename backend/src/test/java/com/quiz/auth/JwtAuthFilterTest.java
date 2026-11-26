@@ -74,4 +74,26 @@ class JwtAuthFilterTest {
         assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
         verify(chain).doFilter(req, res);
     }
+
+    @Test
+    void grantsRoleUnlimitedAuthorityAlongsideRoleUser() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UUID uid = UUID.randomUUID();
+        String token = jwt.issue(uid, "vip_user", "unlimited", 0);
+
+        when(jdbc.queryForList(contains("from profiles where id = ?"), eq(uid)))
+                .thenReturn(List.of(Map.of("role", "unlimited", "ver", 0)));
+
+        HttpServletRequest req = mock(HttpServletRequest.class);
+        HttpServletResponse res = mock(HttpServletResponse.class);
+        FilterChain chain = mock(FilterChain.class);
+        when(req.getHeader("Authorization")).thenReturn("Bearer " + token);
+
+        new JwtAuthFilter(jwt, jdbc).doFilterInternal(req, res, chain);
+
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        assertThat(auth).isNotNull();
+        assertThat(auth.getAuthorities()).extracting("authority")
+                .containsExactlyInAnyOrder("ROLE_USER", "ROLE_UNLIMITED");
+    }
 }

@@ -3,6 +3,7 @@ package com.quiz.announcement;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.List;
@@ -36,18 +37,20 @@ class AnnouncementControllerTest {
 
     @Test
     void updateAnnouncementValidatesRequiredFieldsAndPersists() {
-        assertThrows(IllegalArgumentException.class, () -> controller.updateAnnouncement(Map.of("version", "", "title", "标题")));
-        assertThrows(IllegalArgumentException.class, () -> controller.updateAnnouncement(Map.of("version", "2026-11-02-3", "title", "  ")));
+        assertThrows(IllegalArgumentException.class, () -> controller.updateAnnouncement(
+                new AnnouncementController.AnnouncementUpdateReq("", "标题", null, null, null, null, null)));
+        assertThrows(IllegalArgumentException.class, () -> controller.updateAnnouncement(
+                new AnnouncementController.AnnouncementUpdateReq("2026-11-02-3", "  ", null, null, null, null, null)));
 
         when(jdbc.queryForList(anyString())).thenReturn(List.of());
-        Map<String, Object> payload = Map.of(
-                "version", "2026-11-02-3",
-                "title", "新公告标题",
-                "subtitle", "副标题",
-                "date", "2026 年 11 月 2 日",
-                "footnote", "底部说明",
-                "items", List.of(Map.of("tag", "更新", "title", "条目1", "desc", "说明1")),
-                "history", List.of(Map.of("date", "2026-11-02", "text", "后台热更新公告"))
+        var payload = new AnnouncementController.AnnouncementUpdateReq(
+                "2026-11-02-3",
+                "新公告标题",
+                "副标题",
+                "2026 年 11 月 2 日",
+                "底部说明",
+                List.of(Map.of("tag", "更新", "title", "条目1", "desc", "说明1")),
+                List.of(Map.of("date", "2026-11-02", "text", "后台热更新公告"))
         );
 
         Map<String, Object> saved = controller.updateAnnouncement(payload);
@@ -56,6 +59,19 @@ class AnnouncementControllerTest {
         verify(jdbc).update(contains("insert into site_announcement"),
                 eq("2026-11-02-3"), eq("新公告标题"), eq("副标题"),
                 eq("2026 年 11 月 2 日"), eq("底部说明"), anyString(), anyString());
+    }
+
+    @Test
+    void updateAnnouncementDoesNotWrapDataAccessExceptionIntoBusinessMessage() {
+        when(jdbc.update(contains("insert into site_announcement"),
+                anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString()))
+                .thenThrow(new DataAccessResourceFailureException("ERROR: relation site_announcement detail secret"));
+
+        var payload = new AnnouncementController.AnnouncementUpdateReq(
+                "2026-11-25-1", "标题", "", "", "", List.of(), List.of());
+
+        // 数据库异常必须原样向上抛出由 ApiExceptionHandler 统一返回 500 脱敏，不得包装为 IllegalStateException
+        assertThrows(DataAccessResourceFailureException.class, () -> controller.updateAnnouncement(payload));
     }
 
     @Test

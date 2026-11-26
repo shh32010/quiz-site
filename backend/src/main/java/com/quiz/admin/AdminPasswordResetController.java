@@ -16,7 +16,8 @@ import java.util.UUID;
 /**
  * 管理员处理忘记密码：查看申请、生成临时密码。
  * - 禁止重置其他管理员密码
- * - 改密、递增令牌版本、作废未使用的重置令牌与工单状态变更在同一事务内完成
+ * - 事务内原子抢单（UPDATE ... WHERE status='open' RETURNING username），防止多管理员并发双重置
+ * - 仅在业务目标账号非法时标记工单 rejected，数据库瞬断回滚保持 open 可重试
  * - 记录执行操作的管理员 ID 审计日志
  */
 @RestController
@@ -26,6 +27,13 @@ public class AdminPasswordResetController {
     private static final Logger log = LoggerFactory.getLogger(AdminPasswordResetController.class);
 
     public record ResetReq(String username) {}
+
+    /** 标识业务层面目标账号不可重置（账号不存在、格式非法或系管理员），用于精准区分基础设施异常 */
+    private static final class InvalidResetTargetException extends IllegalArgumentException {
+        InvalidResetTargetException(String message) {
+            super(message);
+        }
+    }
 
     private static final String ALPHABET =
             "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -53,60 +61,71 @@ public class AdminPasswordResetController {
         return Map.of("rows", rows);
     }
 
-    /** 直接按用户名重置（管理员页面用） */
+    /** 直接按用户名重置（管理员页面用），统一按 password_reset_request -> profiles 顺序加锁防死锁，并将 BCrypt 移至事务外 */
     @PostMapping("/reset")
     public Map<String, Object> reset(@AuthenticationPrincipal UUID adminId, @RequestBody ResetReq req) {
         String username = req == null || req.username() == null ? "" : req.username().trim();
-        return tx.execute(status -> resetFor(adminId, username));
+        if (username.length() < 3 || username.length() > 32) {
+            throw new InvalidResetTargetException("用户名长度需 3-32 位");
+        }
+        String temp = tempPassword();
+        String hashedTemp = encoder.encode(temp);
+        return tx.execute(status -> {
+            jdbc.update("""
+                    update password_reset_request
+                       set status = 'handled', admin_note = '已按用户名直接重置并发放临时密码', handled_at = now()
+                     where lower(username) = lower(?) and status = 'open'
+                    """, username);
+            return resetFor(adminId, username, temp, hashedTemp);
+        });
     }
 
-    /** 处理一条找回申请 */
+    /** 原子抢占并处理一条找回申请 */
     @PostMapping("/{id}/reset")
     public Map<String, Object> resetRequest(@AuthenticationPrincipal UUID adminId, @PathVariable long id) {
-        List<Map<String, Object>> rows = jdbc.queryForList(
-                "select username from password_reset_request where id = ? and status = 'open'", id);
-        if (rows.isEmpty()) {
-            throw new IllegalArgumentException("申请不存在或已处理");
-        }
-        String username = String.valueOf(rows.get(0).get("username"));
+        String temp = tempPassword();
+        String hashedTemp = encoder.encode(temp);
         try {
             return tx.execute(status -> {
-                Map<String, Object> result = resetFor(adminId, username);
-                jdbc.update("""
+                List<Map<String, Object>> claimed = jdbc.queryForList("""
                         update password_reset_request
                            set status = 'handled', admin_note = '已重置并发放临时密码', handled_at = now()
-                         where id = ?
+                         where id = ? and status = 'open'
+                        returning username
                         """, id);
-                return result;
+                if (claimed.isEmpty()) {
+                    throw new IllegalArgumentException("申请不存在或已处理");
+                }
+                String username = String.valueOf(claimed.getFirst().get("username"));
+                return resetFor(adminId, username, temp, hashedTemp);
             });
-        } catch (RuntimeException e) {
+        } catch (InvalidResetTargetException e) {
             jdbc.update("""
                     update password_reset_request
                        set status = 'rejected', admin_note = ?, handled_at = now()
-                     where id = ?
+                     where id = ? and status = 'open'
                     """, e.getMessage(), id);
             throw e;
         }
     }
 
-    private Map<String, Object> resetFor(UUID adminId, String username) {
+    private Map<String, Object> resetFor(UUID adminId, String username, String temp, String hashedTemp) {
         if (username.length() < 3 || username.length() > 32) {
-            throw new IllegalArgumentException("用户名长度需 3-32 位");
+            throw new InvalidResetTargetException("用户名长度需 3-32 位");
         }
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "select id, username, role from profiles where lower(username) = lower(?)", username);
         if (rows.isEmpty()) {
-            throw new IllegalArgumentException("用户不存在");
+            throw new InvalidResetTargetException("用户不存在");
         }
         Map<String, Object> target = rows.getFirst();
         if ("admin".equals(target.get("role"))) {
-            throw new IllegalArgumentException("不能通过后台接口重置管理员密码");
+            throw new InvalidResetTargetException("不能通过后台接口重置管理员密码");
         }
-        String temp = tempPassword();
         Object targetId = target.get("id");
         // 递增令牌版本并作废全部未使用的自助重置令牌：所有已登录设备强制下线
         jdbc.update("update profiles set password_hash = ?, token_version = coalesce(token_version, 0) + 1 where id = ?",
-                encoder.encode(temp), targetId);
+                hashedTemp, targetId);
         jdbc.update("update password_reset_token set used_at = now() where profile_id = ? and used_at is null",
                 targetId);
         log.info("管理员 {} 重置用户 {} 密码并作废其旧令牌", adminId, target.get("username"));

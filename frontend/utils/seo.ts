@@ -60,3 +60,11 @@ export function buildPaperDetailJsonLd(paper: PaperItemInput) {
     description: `${paper.name}在线刷题与解析（可练 ${count} 题，满分 ${paper.score ?? 150} 分）`,
   }
 }
+
+/** 安全序列化 JSON-LD：转义 `<` 与特殊行分隔符，阻断 `</script>` 闭合逃逸 */
+export function toSafeJsonLd(value: unknown): string {
+  return (JSON.stringify(value) ?? 'null')
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+}

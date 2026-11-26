@@ -113,7 +113,8 @@ public class KnowledgeService {
         return queryPublishedEntries(sub, "  and c.id in (select id from sub)\n", List.of(chapterId), q, page, size);
     }
 
-    /** 节阅读器：节信息 + 新版结构化讲义 entries + 极简旧版锚点映射 kps */
+    /** 节阅读器：节信息 + 新版结构化讲义 entries + 极简旧版锚点映射 kps（仅开放二/三级考纲节点，按小节 ID 缓存且空讲义不入缓存） */
+    @Cacheable(value = "knowledgeSection", key = "#id", unless = "#result == null || #result['entries'].isEmpty()")
     public Map<String, Object> section(int id, int page, int size) {
         int safeSize = Math.min(Math.max(size, 1), 100);
         int safePage = Math.max(page, 1);
@@ -129,7 +130,7 @@ public class KnowledgeService {
                   from t_chapter c
                   left join t_chapter p on p.id = c.parent_id
                   left join t_chapter r on r.id = coalesce(p.parent_id, p.id)
-                 where c.id = ? and not c.deleted
+                 where c.id = ? and not c.deleted and c.level in (2, 3)
                 """, id);
         if (sectionRows.isEmpty()) {
             return null;
@@ -160,77 +161,77 @@ public class KnowledgeService {
         );
     }
 
-    /** 加载本节下已发布的新版结构化讲义（kb_entry + kb_revision）及每条讲义代表性自测题 */
+    /** 加载本节下已发布的新版结构化讲义（kb_entry + kb_revision）及每条讲义代表性自测题（DataAccessException 直接上抛防空缓存污染） */
     private List<Map<String, Object>> loadPublishedEntries(int sectionId) {
-        try {
-            List<Map<String, Object>> raw = jdbc.queryForList("""
-                    with recursive sub as (
-                      select id, code, name, item_order from t_chapter where id = ? and not deleted
-                      union all
-                      select ch.id, ch.code, ch.name, ch.item_order
-                        from t_chapter ch join sub s on ch.parent_id = s.id
-                       where not ch.deleted
-                    )
-                    select s.id as "nodeId", s.code as "nodeCode", s.name as "nodeName",
-                           r.rev_no as "revNo", r.blocks::text as "blocksJson",
-                           (select count(*) from t_question q
-                             where not q.deleted and q.review_status = 'ok' and q.chapter_id = s.id) as "questionCount"
-                      from sub s
-                      join kb_entry e on e.node_id = s.id and e.status = 'published'
-                      join kb_revision r on r.node_id = e.node_id and r.rev_no = e.published_rev
-                     order by s.item_order nulls last, s.id
-                    """, sectionId);
-            if (raw.isEmpty()) {
-                return List.of();
-            }
-
-            List<Map<String, Object>> nodeQuestions = jdbc.queryForList("""
-                    with recursive sub as (
-                      select id from t_chapter where id = ? and not deleted
-                      union all
-                      select ch.id from t_chapter ch join sub s on ch.parent_id = s.id where not ch.deleted
-                    )
-                    select s.id as "nodeId", q.id, q.question_type as "questionType",
-                           q.stem, q.score, q.option_json as "optionJson", q.blank_count as "blankCount"
-                      from sub s
-                      join kb_entry e on e.node_id = s.id and e.status = 'published'
-                      join lateral (
-                        select q.id, q.question_type, q.stem, q.score, q.option_json, q.blank_count
-                          from t_question q
-                         where not q.deleted and q.review_status = 'ok' and q.chapter_id = s.id
-                         order by case q.qc_grade when 'good' then 0 else 1 end, q.id
-                         limit 3
-                      ) q on true
-                     order by s.id, q.id
-                    """, sectionId);
-
-            Map<Integer, List<Map<String, Object>>> qByNode = new HashMap<>();
-            for (Map<String, Object> q : nodeQuestions) {
-                int nodeId = ((Number) q.get("nodeId")).intValue();
-                qByNode.computeIfAbsent(nodeId, k -> new ArrayList<>()).add(q);
-            }
-
-            List<Map<String, Object>> out = new ArrayList<>();
-            for (Map<String, Object> row : raw) {
-                int nodeId = ((Number) row.get("nodeId")).intValue();
-                String blocksJson = String.valueOf(row.getOrDefault("blocksJson", "[]"));
-                List<Map<String, Object>> blocks = mapper.readValue(
-                        blocksJson, new TypeReference<List<Map<String, Object>>>() {});
-                Map<String, Object> item = new LinkedHashMap<>();
-                item.put("nodeId", nodeId);
-                item.put("nodeCode", row.get("nodeCode"));
-                item.put("nodeName", row.get("nodeName"));
-                item.put("revNo", row.get("revNo"));
-                item.put("questionCount", row.getOrDefault("questionCount", 0));
-                item.put("blocks", blocks);
-                item.put("questions", qByNode.getOrDefault(nodeId, List.of()));
-                out.add(item);
-            }
-            return out;
-        } catch (Exception e) {
-            log.warn("加载小节 {} 讲义失败: {}", sectionId, e.getMessage(), e);
+        List<Map<String, Object>> raw = jdbc.queryForList("""
+                with recursive sub as (
+                  select id, code, name, item_order from t_chapter where id = ? and not deleted
+                  union all
+                  select ch.id, ch.code, ch.name, ch.item_order
+                    from t_chapter ch join sub s on ch.parent_id = s.id
+                   where not ch.deleted
+                )
+                select s.id as "nodeId", s.code as "nodeCode", s.name as "nodeName",
+                       r.rev_no as "revNo", r.blocks::text as "blocksJson",
+                       (select count(*) from t_question q
+                         where not q.deleted and q.review_status = 'ok' and q.chapter_id = s.id) as "questionCount"
+                  from sub s
+                  join kb_entry e on e.node_id = s.id and e.status = 'published'
+                  join kb_revision r on r.node_id = e.node_id and r.rev_no = e.published_rev
+                 order by s.item_order nulls last, s.id
+                """, sectionId);
+        if (raw.isEmpty()) {
             return List.of();
         }
+
+        List<Map<String, Object>> nodeQuestions = jdbc.queryForList("""
+                with recursive sub as (
+                  select id from t_chapter where id = ? and not deleted
+                  union all
+                  select ch.id from t_chapter ch join sub s on ch.parent_id = s.id where not ch.deleted
+                )
+                select s.id as "nodeId", q.id, q.question_type as "questionType",
+                       q.stem, q.score, q.option_json as "optionJson", q.blank_count as "blankCount"
+                  from sub s
+                  join kb_entry e on e.node_id = s.id and e.status = 'published'
+                  join lateral (
+                    select q.id, q.question_type, q.stem, q.score, q.option_json, q.blank_count
+                      from t_question q
+                     where not q.deleted and q.review_status = 'ok' and q.chapter_id = s.id
+                     order by case q.qc_grade when 'good' then 0 else 1 end, q.id
+                     limit 3
+                  ) q on true
+                 order by s.id, q.id
+                """, sectionId);
+
+        Map<Integer, List<Map<String, Object>>> qByNode = new HashMap<>();
+        for (Map<String, Object> q : nodeQuestions) {
+            int nodeId = ((Number) q.get("nodeId")).intValue();
+            qByNode.computeIfAbsent(nodeId, k -> new ArrayList<>()).add(q);
+        }
+
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> row : raw) {
+            int nodeId = ((Number) row.get("nodeId")).intValue();
+            String blocksJson = String.valueOf(row.getOrDefault("blocksJson", "[]"));
+            List<Map<String, Object>> blocks;
+            try {
+                blocks = mapper.readValue(blocksJson, new TypeReference<List<Map<String, Object>>>() {});
+            } catch (Exception e) {
+                log.warn("解析节点 {} 讲义 blocks JSON 失败: {}", nodeId, e.getMessage());
+                blocks = List.of();
+            }
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("nodeId", nodeId);
+            item.put("nodeCode", row.get("nodeCode"));
+            item.put("nodeName", row.get("nodeName"));
+            item.put("revNo", row.get("revNo"));
+            item.put("questionCount", row.getOrDefault("questionCount", 0));
+            item.put("blocks", blocks);
+            item.put("questions", qByNode.getOrDefault(nodeId, List.of()));
+            out.add(item);
+        }
+        return out;
     }
 
     /** 单条考纲节点或旧知识点（用于题目/深链跳转定位到节讲义） */
@@ -281,7 +282,7 @@ public class KnowledgeService {
                  where e.status = 'published'
                    and not c.deleted
                 """ + extraCondition + """
-                   and (? = '' or c.name ilike ? escape '\\' or c.code ilike ? escape '\\' or r.search_text ilike ? escape '\\')
+                   and (? = '' or c.name ilike ? escape '\\' or c.code ilike ? escape '\\' or e.search_text ilike ? escape '\\')
                 """;
 
         List<Object> countArgs = new ArrayList<>(extraParams);
@@ -294,7 +295,6 @@ public class KnowledgeService {
                 withCte + """
                 select count(*)
                   from kb_entry e
-                  join kb_revision r on r.node_id = e.node_id and r.rev_no = e.published_rev
                   join t_chapter c on c.id = e.node_id
                 """ + where,
                 Integer.class, countArgs.toArray());
@@ -316,13 +316,12 @@ public class KnowledgeService {
                        c.code as "nodeCode", c.name as "nodeName",
                        c.name as "title",
                        p.name as "section",
-                       r.search_text as "content",
+                       e.search_text as "content",
                        '' as "importance",
                        (select count(*)
                           from t_question q
                          where not q.deleted and q.review_status = 'ok' and q.chapter_id = c.id) as "questionCount"
                   from kb_entry e
-                  join kb_revision r on r.node_id = e.node_id and r.rev_no = e.published_rev
                   join t_chapter c on c.id = e.node_id
                   left join t_chapter p on p.id = c.parent_id
                 """ + where + """
@@ -333,7 +332,7 @@ public class KnowledgeService {
                         when c.name ilike ? escape '\\' then 2
                         else 3 end,
                    case when ? = '' then 0
-                        else coalesce(nullif(strpos(lower(r.search_text), lower(?)), 0), 999999) end,
+                        else coalesce(nullif(strpos(lower(e.search_text), lower(?)), 0), 999999) end,
                    c.item_order nulls last,
                    c.id
                  limit ? offset ?

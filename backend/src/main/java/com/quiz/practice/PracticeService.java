@@ -3,6 +3,9 @@ package com.quiz.practice;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -42,7 +45,7 @@ public class PracticeService {
      * 不按 deleted_at 过滤，避免用户清空历史后重置额度。
      */
     private void enforceDailyQuestionLimit(UUID uid, int questionId) {
-        String role = jdbc.queryForObject("select role from profiles where id = ?", String.class, uid);
+        String role = resolveCurrentRole(uid);
         // admin：后台权限；unlimited：仅免限，仍是普通用户权限
         if ("admin".equals(role) || "unlimited".equals(role)) return;
 
@@ -59,6 +62,20 @@ public class PracticeService {
         if (used != null && used >= DAILY_QUESTION_LIMIT) {
             throw new IllegalStateException("今日做题已达 200 题上限，明天再来");
         }
+    }
+
+    /** 优先复用 JwtAuthFilter 已实时查库写入的 Authority，免去每次提交作答二次查 profiles 表 */
+    private String resolveCurrentRole(UUID uid) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && uid.equals(auth.getPrincipal()) && auth.getAuthorities() != null && !auth.getAuthorities().isEmpty()) {
+            for (GrantedAuthority ga : auth.getAuthorities()) {
+                String name = ga.getAuthority();
+                if ("ROLE_ADMIN".equals(name)) return "admin";
+                if ("ROLE_UNLIMITED".equals(name)) return "unlimited";
+            }
+            return "user";
+        }
+        return jdbc.queryForObject("select role from profiles where id = ?", String.class, uid);
     }
 
     private void bindUser(UUID uid) {
@@ -197,11 +214,15 @@ public class PracticeService {
         List<Map<String, Object>> rows = jdbc.queryForList("""
                 select q.id, q.question_type as "questionType", q.stem, q.option_json as "optionJson",
                        q.score, q.blank_count as "blankCount",
-                       (select substring(tc.content from '/qimg/[A-Za-z0-9._-]+')
-                          from t_text_content tc where tc.id = q.info_text_content_id) as "imageUrl",
-                       (select string_agg(m[1], ',')
-                          from t_text_content tc, regexp_matches(tc.content, '(/qimg/[A-Za-z0-9._-]+)', 'g') m
-                         where tc.id = q.info_text_content_id) as "imageUrls",
+                       case when q.has_image then (
+                         select substring(tc.content from '/qimg/[A-Za-z0-9._-]+')
+                           from t_text_content tc where tc.id = q.info_text_content_id
+                       ) end as "imageUrl",
+                       case when q.has_image then (
+                         select string_agg(m[1], ',')
+                           from t_text_content tc, regexp_matches(tc.content, '(/qimg/[A-Za-z0-9._-]+)', 'g') m
+                          where tc.id = q.info_text_content_id
+                       ) end as "imageUrls",
                        q.chapter_id as "chapterId",
                        c.code as "chapterCode", c.name as "chapterName",
                        (with recursive anc as (
@@ -321,11 +342,15 @@ public class PracticeService {
         List<Map<String, Object>> rows = jdbc.queryForList("""
                 select q.id, q.question_type as "questionType", q.stem, q.option_json as "optionJson",
                        q.score, q.blank_count as "blankCount",
-                       (select substring(tc.content from '/qimg/[A-Za-z0-9._-]+')
-                          from t_text_content tc where tc.id = q.info_text_content_id) as "imageUrl",
-                       (select string_agg(m[1], ',')
-                          from t_text_content tc, regexp_matches(tc.content, '(/qimg/[A-Za-z0-9._-]+)', 'g') m
-                         where tc.id = q.info_text_content_id) as "imageUrls",
+                       case when q.has_image then (
+                         select substring(tc.content from '/qimg/[A-Za-z0-9._-]+')
+                           from t_text_content tc where tc.id = q.info_text_content_id
+                       ) end as "imageUrl",
+                       case when q.has_image then (
+                         select string_agg(m[1], ',')
+                           from t_text_content tc, regexp_matches(tc.content, '(/qimg/[A-Za-z0-9._-]+)', 'g') m
+                          where tc.id = q.info_text_content_id
+                       ) end as "imageUrls",
                        q.chapter_id as "chapterId",
                        c.code as "chapterCode", c.name as "chapterName",
                        (with recursive anc as (

@@ -3,6 +3,7 @@
 //          或 /practice?session=ID
 // 未登录 = 游客模式：可试做，判分不落库、不进错题本
 import { MODE_LABEL, TYPE_LABEL } from '~/utils/constants'
+import { hasActiveOverlay } from '~/composables/useOverlayScrollLock'
 import {
   derivePracticeTimerState,
   formatPracticeTimerText,
@@ -119,7 +120,7 @@ const remainText = computed(() => formatPracticeTimerText({
 const options = computed<[string, string][]>(() => {
   try {
     return (Object.entries(JSON.parse(question.value?.optionJson || '{}')) as [string, string][])
-      .map(([k, v]) => [k, renderMathText(v)] as [string, string])
+      .map(([k, v]) => [k, String(v ?? '')] as [string, string])
       // 题库源数据存在 A,C,B,D 的 JSON 键顺序；展示统一按字母排序，答案仍按原键判分
       .sort(([a], [b]) => a.localeCompare(b, 'en', { numeric: true }))
   } catch { return [] }
@@ -667,7 +668,7 @@ watch(() => question.value?.id, async (id) => {
 
 usePracticeKeys({
   isEnabled: () => Boolean(question.value) && !finished.value && !sheetOpen.value && !finishOpen.value
-    && !guestSaveOpen.value && !helpOpen.value && !lightboxOpen.value,
+    && !guestSaveOpen.value && !helpOpen.value && !lightboxOpen.value && !quotaApplyOpen.value && !hasActiveOverlay(),
   onSelect: selectOption,
   onSubmit: () => { primaryAction() },
   onNext: () => { goNext() },

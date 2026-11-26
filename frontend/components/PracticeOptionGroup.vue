@@ -1,5 +1,7 @@
 <script setup lang="ts">
-// 刷题页选项与文本作答区组件（单选/判断、多选、填空/综合）
+// 刷题页选项与文本作答区组件（单选/判断、多选、填空/综合；选项公式与 HTML 转义统一内聚在本组件）
+import { renderMathText } from '~/utils/math'
+
 const props = defineProps<{
   questionType: number
   choiceOptions: [string, string][]
@@ -51,7 +53,7 @@ function toggleMulti(key: string) {
            :class="optionClass(k)">
       <input :checked="answer === k" type="radio" :value="k" :disabled="hasFeedback"
              class="mt-1" @change="emit('select-option', k)" />
-      <span class="min-w-0 flex-1"><b class="mr-1">{{ k }}.</b><span v-html="v"></span></span>
+      <span class="min-w-0 flex-1"><b class="mr-1">{{ k }}.</b><span class="whitespace-pre-wrap break-words" v-html="renderMathText(v)"></span></span>
       <span v-if="optionIsCorrect(k)" class="text-success-fg">✓</span>
       <span v-else-if="hasFeedback && optionSelected(k)" class="text-danger-fg">✗</span>
     </label>
@@ -63,7 +65,7 @@ function toggleMulti(key: string) {
            :class="optionClass(k)">
       <input :checked="multi.includes(k)" type="checkbox" :value="k" :disabled="hasFeedback"
              class="mt-1" @change="toggleMulti(k)" />
-      <span class="min-w-0 flex-1"><b class="mr-1">{{ k }}.</b><span v-html="v"></span></span>
+      <span class="min-w-0 flex-1"><b class="mr-1">{{ k }}.</b><span class="whitespace-pre-wrap break-words" v-html="renderMathText(v)"></span></span>
       <span v-if="optionIsCorrect(k)" class="text-success-fg">✓</span>
       <span v-else-if="hasFeedback && optionSelected(k)" class="text-danger-fg">✗</span>
     </label>

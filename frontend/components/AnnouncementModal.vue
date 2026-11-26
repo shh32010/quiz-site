@@ -2,7 +2,7 @@
 // 站内公告：首次进入按版本弹一次，也可从页脚手动打开（优先拉取后台配置，回退内置配置）
 const { open, announcement, dismiss, showIfNew } = useAnnouncement()
 const route = useRoute()
-useOverlayScrollLock(open)
+const { isTopOverlay } = useOverlayScrollLock(open, { onEscape: dismiss })
 
 // 等客户端挂载后再渲染 Teleport，避免 SSR 水合时 teleport 锚点错位
 const mounted = ref(false)
@@ -79,11 +79,8 @@ watch(() => route.path, (path) => {
 })
 
 function onKeydown(e: KeyboardEvent) {
-  if (!open.value) return
-  if (e.key === 'Escape') {
-    e.preventDefault()
-    dismiss()
-  } else if (e.key === 'Tab') {
+  if (!open.value || !isTopOverlay()) return
+  if (e.key === 'Tab') {
     trapTab(e)
   }
 }

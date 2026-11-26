@@ -1,10 +1,11 @@
 -- ============================================================================
 -- quiz-site 生产数据库纯净结构基线（Baseline Schema）
--- 导出基线日期：2026-11-25（PostgreSQL 17，仅含结构/视图/索引/函数/触发器，不含业务数据与临时备份表）
+-- 导出基线日期：2026-11-25（PostgreSQL 17，P1 索引与讲义检索下沉迁移后，不含业务数据与临时备份表）
 -- 用途：新环境空库初始化、灾备恢复对照及本地/CI 测试环境建库参考
 -- ============================================================================
 
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
 
 CREATE SCHEMA IF NOT EXISTS auth;
 
@@ -41,7 +42,7 @@ SET row_security = off;
 -- Name: public; Type: SCHEMA; Schema: -; Owner: -
 --
 
-CREATE SCHEMA public;
+CREATE SCHEMA IF NOT EXISTS public;
 
 
 --
@@ -49,6 +50,29 @@ CREATE SCHEMA public;
 --
 
 COMMENT ON SCHEMA public IS 'standard public schema';
+
+
+--
+-- Name: ai_quota_refund(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ai_quota_refund() RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+declare
+  v_cnt integer;
+begin
+  if auth.uid() is null then
+    raise exception '未登录' using errcode = '28000';
+  end if;
+  update ai_usage
+     set cnt = greatest(ai_usage.cnt - 1, 0)
+   where user_id = auth.uid()
+     and day = (now() at time zone 'utc')::date
+  returning cnt into v_cnt;
+  return coalesce(v_cnt, 0);
+end $$;
 
 
 --
@@ -390,6 +414,23 @@ $$;
 
 
 --
+-- Name: propagate_kb_revision_search_text(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.propagate_kb_revision_search_text() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'public'
+    AS $$
+begin
+  update public.kb_entry e
+     set search_text = coalesce(new.search_text, '')
+   where e.node_id = new.node_id
+     and e.published_rev = new.rev_no;
+  return new;
+end $$;
+
+
+--
 -- Name: protect_gold_question(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -440,6 +481,41 @@ begin
   end if;
   return new;
 end $$;
+
+
+--
+-- Name: rls_auto_enable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rls_auto_enable() RETURNS event_trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  cmd record;
+  tbl name;
+BEGIN
+  FOR cmd IN
+    SELECT *
+    FROM pg_event_trigger_ddl_commands()
+    WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+      AND object_type IN ('table','partitioned table')
+  LOOP
+     IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') AND cmd.schema_name NOT IN ('pg_catalog','information_schema') AND cmd.schema_name NOT LIKE 'pg_toast%' AND cmd.schema_name NOT LIKE 'pg_temp%' THEN
+      BEGIN
+        SELECT c.relname INTO tbl FROM pg_catalog.pg_class c WHERE c.oid = cmd.objid;
+        EXECUTE format('alter table if exists %I.%I enable row level security', cmd.schema_name, tbl);
+        RAISE LOG 'rls_auto_enable: enabled RLS on %', cmd.object_identity;
+      EXCEPTION
+        WHEN OTHERS THEN
+          RAISE LOG 'rls_auto_enable: failed to enable RLS on %', cmd.object_identity;
+      END;
+     ELSE
+        RAISE LOG 'rls_auto_enable: skip % (either system schema or not in enforced list: %.)', cmd.object_identity, cmd.schema_name;
+     END IF;
+  END LOOP;
+END;
+$$;
 
 
 --
@@ -569,6 +645,29 @@ begin
   values (v_user, p_question, p_type, left(p_content, 2000), left(p_screenshot, 512))
   returning id into v_id;
   return jsonb_build_object('ok', true, 'id', v_id);
+end $$;
+
+
+--
+-- Name: sync_kb_entry_search_text(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sync_kb_entry_search_text() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'public'
+    AS $$
+begin
+  if new.published_rev is null then
+    new.search_text := '';
+  else
+    select coalesce(r.search_text, '')
+      into new.search_text
+      from public.kb_revision r
+     where r.node_id = new.node_id
+       and r.rev_no = new.published_rev;
+    new.search_text := coalesce(new.search_text, '');
+  end if;
+  return new;
 end $$;
 
 
@@ -754,7 +853,8 @@ CREATE TABLE public.kb_entry (
     node_id integer NOT NULL,
     status character varying(20) DEFAULT 'draft'::character varying NOT NULL,
     published_rev integer,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    search_text text DEFAULT ''::text NOT NULL
 );
 
 
@@ -1668,17 +1768,17 @@ CREATE INDEX idx_epq_q ON public.exam_paper_question USING btree (question_id);
 
 
 --
--- Name: idx_evt_hash; Type: INDEX; Schema: public; Owner: -
+-- Name: idx_evt_created_at; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_evt_hash ON public.email_verification_token USING btree (token_hash);
+CREATE INDEX idx_evt_created_at ON public.email_verification_token USING btree (created_at);
 
 
 --
--- Name: idx_evt_profile; Type: INDEX; Schema: public; Owner: -
+-- Name: idx_evt_profile_created; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_evt_profile ON public.email_verification_token USING btree (profile_id);
+CREATE INDEX idx_evt_profile_created ON public.email_verification_token USING btree (profile_id, created_at DESC);
 
 
 --
@@ -1700,6 +1800,13 @@ CREATE INDEX idx_fav_user ON public.favorite_question USING btree (user_id, crea
 --
 
 CREATE INDEX idx_feedback_status ON public.feedback USING btree (status, created_at DESC);
+
+
+--
+-- Name: idx_kb_entry_search_trgm; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_kb_entry_search_trgm ON public.kb_entry USING gin (search_text public.gin_trgm_ops);
 
 
 --
@@ -1738,6 +1845,13 @@ CREATE INDEX idx_pa_question ON public.practice_answer USING btree (question_id)
 
 
 --
+-- Name: idx_pa_user_answered_inc_q; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_pa_user_answered_inc_q ON public.practice_answer USING btree (user_id, answered_at DESC) INCLUDE (question_id);
+
+
+--
 -- Name: idx_practice_answer_user_active; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1763,6 +1877,13 @@ CREATE INDEX idx_profiles_email_lower ON public.profiles USING btree (lower((ema
 --
 
 CREATE INDEX idx_prr_status_created ON public.password_reset_request USING btree (status, created_at DESC);
+
+
+--
+-- Name: idx_prt_created_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_prt_created_at ON public.password_reset_token USING btree (created_at);
 
 
 --
@@ -1906,17 +2027,17 @@ CREATE INDEX idx_wq_question ON public.wrong_question USING btree (question_id);
 
 
 --
--- Name: idx_wrong_question_user_active; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_wrong_question_user_active ON public.wrong_question USING btree (user_id) WHERE (deleted_at IS NULL);
-
-
---
 -- Name: idx_wrong_review; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_wrong_review ON public.wrong_question USING btree (user_id, resolved, next_review_at);
+
+
+--
+-- Name: idx_wrong_review_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_wrong_review_active ON public.wrong_question USING btree (user_id, resolved, next_review_at, question_id) WHERE (deleted_at IS NULL);
 
 
 --
@@ -1927,6 +2048,13 @@ CREATE UNIQUE INDEX uq_profiles_username ON public.profiles USING btree (lower((
 
 
 --
+-- Name: ux_evt_token_hash; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX ux_evt_token_hash ON public.email_verification_token USING btree (token_hash);
+
+
+--
 -- Name: ux_profiles_email_verified; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1934,10 +2062,31 @@ CREATE UNIQUE INDEX ux_profiles_email_verified ON public.profiles USING btree (l
 
 
 --
+-- Name: ux_prr_open_username; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX ux_prr_open_username ON public.password_reset_request USING btree (lower((username)::text)) WHERE ((status)::text = 'open'::text);
+
+
+--
 -- Name: ux_prt_token_hash; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE UNIQUE INDEX ux_prt_token_hash ON public.password_reset_token USING btree (token_hash);
+
+
+--
+-- Name: kb_entry trg_kb_entry_sync_search_text; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_kb_entry_sync_search_text BEFORE INSERT OR UPDATE OF node_id, published_rev, status ON public.kb_entry FOR EACH ROW EXECUTE FUNCTION public.sync_kb_entry_search_text();
+
+
+--
+-- Name: kb_revision trg_kb_revision_propagate_search_text; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_kb_revision_propagate_search_text AFTER INSERT OR UPDATE OF search_text ON public.kb_revision FOR EACH ROW EXECUTE FUNCTION public.propagate_kb_revision_search_text();
 
 
 --
@@ -1968,6 +2117,14 @@ ALTER TABLE ONLY public.email_verification_token
 
 ALTER TABLE ONLY public.kb_entry
     ADD CONSTRAINT kb_entry_node_id_fkey FOREIGN KEY (node_id) REFERENCES public.t_chapter(id) ON DELETE CASCADE;
+
+
+--
+-- Name: kb_entry kb_entry_published_rev_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.kb_entry
+    ADD CONSTRAINT kb_entry_published_rev_fkey FOREIGN KEY (node_id, published_rev) REFERENCES public.kb_revision(node_id, rev_no);
 
 
 --
@@ -2308,3 +2465,14 @@ ALTER TABLE public.wrong_question ENABLE ROW LEVEL SECURITY;
 --
 -- PostgreSQL database dump complete
 --
+
+
+
+-- 最小权限补充：ai_quota_refund 仅允许应用角色调用
+DO $$
+BEGIN
+  REVOKE ALL ON FUNCTION public.ai_quota_refund() FROM PUBLIC;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quiz_app') THEN
+    GRANT EXECUTE ON FUNCTION public.ai_quota_refund() TO quiz_app;
+  END IF;
+END $$;

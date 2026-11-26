@@ -2,6 +2,7 @@
 // 重置密码：从邮件链接进入，?token=xxx
 useHead({ title: '重置密码' })
 const api = useApi()
+const auth = useAuth()
 const route = useRoute()
 const token = computed(() => String(route.query.token ?? ''))
 const password = ref('')
@@ -29,6 +30,8 @@ async function submit() {
   loading.value = true
   try {
     await api.post('/api/auth/reset', { token: token.value, password: password.value })
+    // 清理本机可能残留的旧登录 Token 与个人缓存，避免与递增后的服务端 token_version 冲突
+    auth.clear()
     done.value = true
     msg.value = '密码已重置，其他设备已退出登录，请用新密码登录。'
   } catch (e: any) {

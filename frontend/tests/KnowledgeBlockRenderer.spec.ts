@@ -153,6 +153,8 @@ describe('KnowledgeBlockRenderer Callout 样式渲染测试', () => {
 
     const img = wrapper.find('img')
     expect(img.attributes('alt')).toBe('甜甜圈图各组成部分比例对比示例')
+    expect(img.attributes('width')).toBe('1320')
+    expect(img.attributes('height')).toBe('780')
     const figcap = wrapper.find('figcaption')
     expect(figcap.exists()).toBe(true)
     expect(figcap.text()).toBe('甜甜圈图与 Donut Plot 组成部分比例示例')

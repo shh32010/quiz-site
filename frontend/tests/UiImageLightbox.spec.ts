@@ -80,4 +80,28 @@ describe('UiImageLightbox', () => {
     expect(document.body.style.overflow).toBe('')
     modal.unmount()
   })
+
+  it('多弹层叠加时按一次 Escape 仅关闭栈顶灯箱，再按一次才关闭底层弹窗', async () => {
+    const modal = mount(UiModal, {
+      props: { modelValue: true, title: '外层目录弹窗' },
+      global: { stubs: { teleport: true } },
+    })
+    wrapper = mountLightbox({ modelValue: true, images: ['/a.jpg'] })
+    await nextTick()
+
+    // 第一次按 Escape：只应关闭后打开的栈顶灯箱，外层弹窗保持打开
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(wrapper.emitted('update:modelValue')).toEqual([[false]])
+    expect(modal.emitted('update:modelValue')).toBeUndefined()
+
+    // 模拟父组件响应关闭灯箱后，第二次按 Escape 才关闭外层弹窗
+    await wrapper.setProps({ modelValue: false })
+    await nextTick()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(modal.emitted('update:modelValue')).toEqual([[false]])
+
+    modal.unmount()
+  })
 })

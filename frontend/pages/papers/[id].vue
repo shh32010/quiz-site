@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 真题卷详情：卷面分节
-import { buildPaperDetailJsonLd } from '~/utils/seo'
+import { buildPaperDetailJsonLd, toSafeJsonLd } from '~/utils/seo'
 
 const route = useRoute()
 const id = computed(() => Number(route.params.id))
@@ -9,7 +9,7 @@ const { data } = await useFetch<any>(() => `/api/papers/${id.value}`)
 useHead(() => ({
   title: data.value?.paper?.name ? `${data.value.paper.name} · 历年真题` : '真题详情',
   script: data.value?.paper
-    ? [{ type: 'application/ld+json', innerHTML: JSON.stringify(buildPaperDetailJsonLd(data.value.paper)).replace(/</g, '\\u003c') }]
+    ? [{ type: 'application/ld+json', innerHTML: toSafeJsonLd(buildPaperDetailJsonLd(data.value.paper)) }]
     : [],
 }))
 </script>

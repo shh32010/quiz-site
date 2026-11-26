@@ -42,7 +42,15 @@ let lastFocused: HTMLElement | null = null
 const activeCategory = computed(() =>
   categories.find(item => item.key === category.value) ?? categories[3])
 
-useOverlayScrollLock(open)
+function closePanel() {
+  if (!open.value) return
+  open.value = false
+  lastFocused?.focus?.()
+  lastFocused = null
+  emit('close')
+}
+
+const { isTopOverlay } = useOverlayScrollLock(open, { onEscape: closePanel })
 
 function openPanel() {
   // 发送成功后再次打开时回到新表单，而不是停在“已送达”
@@ -55,14 +63,6 @@ function openPanel() {
   nextTick(() => textarea.value?.focus())
 }
 
-function closePanel() {
-  if (!open.value) return
-  open.value = false
-  lastFocused?.focus?.()
-  lastFocused = null
-  emit('close')
-}
-
 function reset() {
   content.value = ''
   contact.value = ''
@@ -72,7 +72,7 @@ function reset() {
 }
 
 function viewAnnouncement() {
-  open.value = false
+  closePanel()
   showAnnouncement()
 }
 
@@ -130,11 +130,8 @@ function trapTab(e: KeyboardEvent) {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (!open.value) return
-  if (e.key === 'Escape') {
-    e.preventDefault()
-    closePanel()
-  } else if (e.key === 'Tab') {
+  if (!open.value || !isTopOverlay()) return
+  if (e.key === 'Tab') {
     trapTab(e)
   }
 }

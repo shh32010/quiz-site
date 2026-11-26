@@ -294,8 +294,10 @@ async function copyCode(blockId: string, code?: string) {
         <figure v-else-if="block.t === 'img' && block.src" class="my-2 flex flex-col items-center">
           <img :src="block.src"
                :alt="block.alt || block.title || '讲义配图'"
+               :width="block.w || undefined"
+               :height="block.h || undefined"
                loading="lazy"
-               class="max-h-96 max-w-full cursor-zoom-in rounded-lg border border-line-subtle bg-white object-contain p-1"
+               class="h-auto max-h-96 w-auto max-w-full cursor-zoom-in rounded-lg border border-line-subtle bg-white object-contain p-1"
                @click="openImage(block.src)" />
           <figcaption v-if="block.caption" class="mt-1.5 text-center text-xs text-fg-muted" v-html="inlineHtml(block.caption)" />
         </figure>

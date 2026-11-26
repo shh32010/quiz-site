@@ -15,9 +15,14 @@ const input = ref(q.value)
 
 watch(q, value => { input.value = value })
 
-const { data, pending, error } = await useFetch<any>('/api/knowledge/search', {
-  query: { q, page, size },
-})
+// 空关键词访问时返回静态空结构，避免浪费后端检索限流配额并消除 Nuxt SSR null 告警
+const { data, pending, error } = await useAsyncData<any>(
+  () => `kb-search:${q.value}:${page.value}`,
+  () => q.value
+    ? $fetch('/api/knowledge/search', { query: { q: q.value, page: page.value, size } })
+    : Promise.resolve({ total: 0, page: 1, size, rows: [] }),
+  { watch: [q, page] },
+)
 
 const totalPages = computed(() => Math.max(1, Math.ceil((data.value?.total ?? 0) / size)))
 

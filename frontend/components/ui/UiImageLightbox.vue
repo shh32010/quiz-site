@@ -16,6 +16,7 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{ 'update:modelValue': [value: boolean] }>()
 
+const mounted = ref(false)
 const index = ref(0)
 const scale = ref(1)
 const panel = ref<HTMLElement | null>(null)
@@ -25,7 +26,6 @@ let lastFocused: HTMLElement | null = null
 const total = computed(() => props.images.length)
 const visible = computed(() => props.modelValue && total.value > 0)
 const current = computed(() => props.images[index.value] ?? '')
-useOverlayScrollLock(visible)
 const imgStyle = computed(() => scale.value === 1
   ? { maxWidth: '100%', maxHeight: '100%' }
   : { width: `${Math.round(scale.value * 100)}%`, maxWidth: 'none', maxHeight: 'none' })
@@ -33,6 +33,8 @@ const imgStyle = computed(() => scale.value === 1
 function close() {
   emit('update:modelValue', false)
 }
+
+const { isTopOverlay } = useOverlayScrollLock(visible, { onEscape: close })
 
 function prev() {
   if (index.value <= 0) return
@@ -60,6 +62,11 @@ function trapTab(e: KeyboardEvent) {
   const first = items[0]
   const last = items[items.length - 1]
   const active = document.activeElement as HTMLElement | null
+  if (!active || !panel.value.contains(active)) {
+    e.preventDefault()
+    ;(e.shiftKey ? last : first).focus()
+    return
+  }
   if (e.shiftKey && active === first) {
     e.preventDefault()
     last.focus()
@@ -70,14 +77,11 @@ function trapTab(e: KeyboardEvent) {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (!props.modelValue) return
+  if (!visible.value || !isTopOverlay()) return
   // 不拦截浏览器/系统快捷键（Alt+←、Ctrl+- 等）
   if (e.altKey || e.ctrlKey || e.metaKey) return
   if (e.key === 'Tab') {
     trapTab(e)
-  } else if (e.key === 'Escape') {
-    e.preventDefault()
-    close()
   } else if (e.key === 'ArrowLeft') {
     e.preventDefault()
     prev()
@@ -116,13 +120,17 @@ watch(total, (n) => {
   }
   if (index.value >= n) index.value = n - 1
 })
-watch(() => props.modelValue, sync, { immediate: true })
+watch(() => props.modelValue, sync)
 watch(() => props.startIndex, (v) => {
   if (!props.modelValue) return
   index.value = Math.min(Math.max(0, v), Math.max(0, total.value - 1))
   scale.value = 1
 })
-onMounted(() => window.addEventListener('keydown', onKeydown))
+onMounted(() => {
+  mounted.value = true
+  window.addEventListener('keydown', onKeydown)
+  if (props.modelValue) sync(true)
+})
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
   sync(false)
@@ -130,7 +138,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <Teleport to="body">
+  <Teleport v-if="mounted" to="body">
     <div v-if="modelValue && total" ref="panel" class="fixed inset-0 z-[70] flex flex-col bg-black/95"
          role="dialog" aria-modal="true" aria-label="题目图片预览" @click.self="close">
       <div class="flex items-center justify-between gap-2 px-3 py-2 text-white sm:px-4">

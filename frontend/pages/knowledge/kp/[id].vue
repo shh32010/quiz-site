@@ -4,8 +4,10 @@ import type { KNode } from '~/utils/knowledge'
 
 const route = useRoute()
 const id = computed(() => Number(route.params.id))
-const { data: kp } = await useFetch<any>(() => `/api/knowledge/${id.value}`)
-const { data: tree } = await useFetch<KNode[]>('/api/knowledge/tree')
+const [{ data: kp }, { data: tree }] = await Promise.all([
+  useFetch<any>(() => `/api/knowledge/${id.value}`),
+  useFetch<KNode[]>('/api/knowledge/tree'),
+])
 
 useHead({ title: '知识点阅读' })
 

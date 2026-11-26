@@ -48,6 +48,7 @@ class KnowledgeServiceTest {
         Map<String, Object> result = service.section(238, 1, 60);
 
         assertThat(result).isNotNull();
+        verify(jdbc).queryForList(contains("c.level in (2, 3)"), eq(238));
         List<Map<String, Object>> entries = (List<Map<String, Object>>) result.get("entries");
         assertThat(entries).hasSize(1);
         assertThat(entries.getFirst().get("nodeCode")).isEqualTo("S1-1.1");
@@ -237,5 +238,16 @@ class KnowledgeServiceTest {
 
         verify(jdbc).queryForObject(contains("escape '\\'"), eq(Integer.class),
                 eq("100%_test"), eq("%100\\%\\_test%"), eq("%100\\%\\_test%"), eq("%100\\%\\_test%"));
+        verify(jdbc).queryForList(contains("e.search_text"), any(Object[].class));
+    }
+
+    @Test
+    void sectionMethodIsAnnotatedWithCacheable() throws Exception {
+        var method = KnowledgeService.class.getMethod("section", int.class, int.class, int.class);
+        var cacheable = method.getAnnotation(org.springframework.cache.annotation.Cacheable.class);
+        assertThat(cacheable).isNotNull();
+        assertThat(cacheable.value()).containsExactly("knowledgeSection");
+        assertThat(cacheable.key()).isEqualTo("#id");
+        assertThat(cacheable.unless()).contains("entries");
     }
 }

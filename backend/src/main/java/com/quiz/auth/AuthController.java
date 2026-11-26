@@ -8,18 +8,29 @@ import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.lang.Nullable;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 注册 / 登录 / 当前用户 / 绑定邮箱。
@@ -46,20 +57,55 @@ public class AuthController {
             @NotBlank(message = "请输入当前密码") String oldPassword,
             @NotBlank @Size(min = 6, max = 64, message = "新密码需 6-64 位") String newPassword) {}
 
+    private static final int MAX_IP_IDENTIFIER_FAILURES = 5;
+    private static final int MAX_GLOBAL_ACCOUNT_FAILURES = 25;
+    private static final Duration LOGIN_LOCK_TTL = Duration.ofMinutes(15);
+    private static final int LOCAL_FAIL_MAX_KEYS = 5_000;
+    private static final String FALLBACK_DUMMY_BCRYPT =
+            "$2a$10$7EqJtq98hPqEX7fNZaFWoOHiZ/0x5J4nN9vH1t1J9g1k7tX8Z3K6u";
+
+    private static final DefaultRedisScript<Long> INCR_FAIL_SCRIPT;
+
+    static {
+        INCR_FAIL_SCRIPT = new DefaultRedisScript<>();
+        INCR_FAIL_SCRIPT.setResultType(Long.class);
+        INCR_FAIL_SCRIPT.setScriptText("""
+                local c = redis.call('INCR', KEYS[1])
+                redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+                return c
+                """);
+    }
+
+    private record LocalFailEntry(int count, long expiresAtMs) {}
+
     private final UserRepository users;
     private final PasswordEncoder encoder;
     private final JwtService jwt;
     private final org.springframework.jdbc.core.JdbcTemplate jdbc;
     private final EmailVerificationService verification;
+    private final StringRedisTemplate redis;
+    private final String dummyPasswordHash;
+    private final ConcurrentHashMap<String, LocalFailEntry> localFailFallback = new ConcurrentHashMap<>();
 
     public AuthController(UserRepository users, PasswordEncoder encoder, JwtService jwt,
                           org.springframework.jdbc.core.JdbcTemplate jdbc,
                           EmailVerificationService verification) {
+        this(users, encoder, jwt, jdbc, verification, null);
+    }
+
+    @Autowired
+    public AuthController(UserRepository users, PasswordEncoder encoder, JwtService jwt,
+                          org.springframework.jdbc.core.JdbcTemplate jdbc,
+                          EmailVerificationService verification,
+                          @Nullable StringRedisTemplate redis) {
         this.users = users;
         this.encoder = encoder;
         this.jwt = jwt;
         this.jdbc = jdbc;
         this.verification = verification;
+        this.redis = redis;
+        String encoded = encoder.encode("dummy-" + UUID.randomUUID());
+        this.dummyPasswordHash = (encoded == null || encoded.isBlank()) ? FALLBACK_DUMMY_BCRYPT : encoded;
     }
 
     @PostMapping("/register")
@@ -107,6 +153,15 @@ public class AuthController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("message", "用户名/邮箱或密码错误"));
         }
         String identifier = req.username().trim();
+        String ip = clientIp(request);
+        // 主冷却维度绑定「客户端 IP + 目标标识」（5 次/15m）：阻断单 IP 猜解，同时防止攻击者跨网恶意锁死他人正常 IP 登录
+        String ipIdLockKey = loginFailKey("ip_id:" + ip + ":" + identifier.toLowerCase(Locale.ROOT));
+        if (isLoginLocked(ipIdLockKey, MAX_IP_IDENTIFIER_FAILURES)) {
+            // 存在与不存在的标识均在第 6 次进入此分支，无账号存在性枚举差异，且免跑 BCrypt 保护 CPU
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body(Map.of("message", "登录尝试过于频繁，请 15 分钟后再试"));
+        }
+
         User u;
         if (identifier.contains("@")) {
             // 邮箱可能被多个未验证账号重复占用：优先已验证账号；多个未验证账号时要求改用用户名
@@ -118,9 +173,30 @@ public class AuthController {
         } else {
             u = users.findByUsernameIgnoreCase(identifier).orElse(null);
         }
-        if (u == null || u.getPasswordHash() == null
-                || !encoder.matches(req.password(), u.getPasswordHash())) {
+        // 二级全局防分布式代理池兜底（25 次/15m）
+        String globalAcctKey = u == null ? null : loginFailKey("uid:" + u.getId());
+        boolean globalLocked = globalAcctKey != null && isLoginLocked(globalAcctKey, MAX_GLOBAL_ACCOUNT_FAILURES);
+
+        // 账号不存在、无哈希或全局冷却时统一对比随机静态 BCrypt 哈希，消除账号枚举时序侧信道
+        String targetHash = (!globalLocked && u != null && u.getPasswordHash() != null)
+                ? u.getPasswordHash()
+                : dummyPasswordHash;
+        boolean matched = encoder.matches(req.password(), targetHash);
+
+        if (globalLocked) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body(Map.of("message", "登录尝试过于频繁，请 15 分钟后再试"));
+        }
+        if (u == null || u.getPasswordHash() == null || !matched) {
+            recordLoginFailure(ipIdLockKey);
+            if (globalAcctKey != null) {
+                recordLoginFailure(globalAcctKey);
+            }
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("message", "用户名/邮箱或密码错误"));
+        }
+        clearLoginFailure(ipIdLockKey);
+        if (globalAcctKey != null) {
+            clearLoginFailure(globalAcctKey);
         }
         recordLogin(u.getId(), request);
         return ResponseEntity.ok(Map.of("token", jwt.issue(u), "username", u.getUsername(), "role", u.getRole()));
@@ -249,20 +325,76 @@ public class AuthController {
         }
     }
 
-    /** 优先取 nginx 覆盖写入的 X-Real-IP，避免客户端伪造 X-Forwarded-For */
+    /** 仅信任同机 Nginx 覆盖写入的 X-Real-IP，无此头时回退底层连接地址，忽略可伪造的 X-Forwarded-For */
     private static String clientIp(HttpServletRequest request) {
         String real = request.getHeader("X-Real-IP");
         if (real != null && !real.isBlank()) {
             return truncateIp(real.trim());
         }
-        String xff = request.getHeader("X-Forwarded-For");
-        if (xff != null && !xff.isBlank()) {
-            String first = xff.split(",")[0].trim();
-            if (!first.isEmpty()) {
-                return truncateIp(first);
+        return truncateIp(request.getRemoteAddr());
+    }
+
+    private boolean isLoginLocked(String key, int threshold) {
+        if (redis != null) {
+            try {
+                String val = redis.opsForValue().get(key);
+                return val != null && Long.parseLong(val) >= threshold;
+            } catch (Exception e) {
+                log.warn("读取 Redis 登录失败计数异常，降级为本地内存: {}", e.getMessage());
             }
         }
-        return truncateIp(request.getRemoteAddr());
+        LocalFailEntry entry = localFailFallback.get(key);
+        if (entry == null) {
+            return false;
+        }
+        if (entry.expiresAtMs() <= System.currentTimeMillis()) {
+            localFailFallback.remove(key, entry);
+            return false;
+        }
+        return entry.count() >= threshold;
+    }
+
+    private void recordLoginFailure(String key) {
+        if (redis != null) {
+            try {
+                redis.execute(INCR_FAIL_SCRIPT, List.of(key), String.valueOf(LOGIN_LOCK_TTL.toSeconds()));
+                return;
+            } catch (Exception e) {
+                log.warn("写入 Redis 登录失败计数异常，降级为本地内存: {}", e.getMessage());
+            }
+        }
+        long now = System.currentTimeMillis();
+        if (localFailFallback.size() > LOCAL_FAIL_MAX_KEYS) {
+            localFailFallback.entrySet().removeIf(en -> en.getValue().expiresAtMs() <= now);
+            if (localFailFallback.size() > LOCAL_FAIL_MAX_KEYS) {
+                localFailFallback.clear();
+            }
+        }
+        long exp = now + LOGIN_LOCK_TTL.toMillis();
+        localFailFallback.compute(key, (k, old) -> {
+            int base = (old == null || old.expiresAtMs() <= now) ? 0 : old.count();
+            return new LocalFailEntry(base + 1, exp);
+        });
+    }
+
+    private void clearLoginFailure(String key) {
+        localFailFallback.remove(key);
+        if (redis != null) {
+            try {
+                redis.delete(key);
+            } catch (Exception e) {
+                log.debug("清理 Redis 登录失败计数异常: {}", e.getMessage());
+            }
+        }
+    }
+
+    private static String loginFailKey(String raw) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return "quiz:auth:fail:" + HexFormat.of().formatHex(md.digest(raw.getBytes(StandardCharsets.UTF_8))).substring(0, 24);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 不可用", e);
+        }
     }
 
     private static String truncateIp(String ip) {

@@ -195,4 +195,34 @@ class PracticeServiceTest {
         assertThat(res.get("autoSubmit")).isEqualTo(true);
         assertThat(res.get("remainingSec")).isEqualTo(0);
     }
+
+    @Test
+    void submitUsesSecurityContextAuthorityWithoutQueryingProfilesAgain() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UUID uid = UUID.randomUUID();
+        var auth = new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                uid, null, List.of(
+                new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_USER"),
+                new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_UNLIMITED")));
+        org.springframework.security.core.context.SecurityContextHolder.getContext().setAuthentication(auth);
+        try {
+            when(jdbc.queryForList(contains("from practice_session where id = ? and user_id = ?"), eq(10L), eq(uid)))
+                    .thenReturn(List.of(Map.of("finished", false)));
+            when(jdbc.queryForObject(contains("from session_question sq"), eq(Integer.class), eq(10L), eq(1001)))
+                    .thenReturn(1);
+            when(jdbc.queryForObject(startsWith("select set_config"), eq(String.class), anyString()))
+                    .thenReturn("");
+            when(jdbc.queryForObject(startsWith("select submit_answer"), eq(String.class), eq(10L), eq(1001), eq("A")))
+                    .thenReturn("{\"is_correct\":true,\"score_got\":2,\"max_score\":2}");
+
+            PracticeService service = new PracticeService(jdbc);
+            Map<String, Object> res = service.submit(10L, 1001, "A", uid);
+
+            assertThat(res.get("is_correct")).isEqualTo(true);
+            // 已从 SecurityContext 得知 ROLE_UNLIMITED，不再二次查询 profiles 表
+            verify(jdbc, never()).queryForObject(eq("select role from profiles where id = ?"), eq(String.class), any());
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder.clearContext();
+        }
+    }
 }

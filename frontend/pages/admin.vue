@@ -2,10 +2,13 @@
 // 管理后台（仅 admin 可见数据）
 import { localDateKey, nextAnnouncementVersion, type Announcement } from '~/utils/announcement'
 
-definePageMeta({ middleware: 'auth' })
+definePageMeta({ middleware: 'admin' })
 const api = useApi()
 const ask = useConfirm()
 const { announcement, load: reloadAnnouncement } = useAnnouncement()
+const adminVerified = useState<boolean>('admin_verified', () => false)
+const authorized = ref(adminVerified.value)
+const checkingAuth = ref(!adminVerified.value)
 const stats = ref<any>(null)
 const feedback = ref<any[]>([])
 const resets = ref<any[]>([])
@@ -114,17 +117,44 @@ async function loadFeedback() {
 }
 
 async function load() {
+  error.value = ''
   try {
-    stats.value = await api.get('/api/admin/stats')
-    await loadFeedback()
-    const r = await api.get<{ rows: any[] }>('/api/admin/password-resets')
-    resets.value = r.rows
-    const u = await api.get<{ rows: any[] }>('/api/admin/users')
-    users.value = u.rows
-    await loadVisits()
-    const currentAnn = await reloadAnnouncement(true)
-    syncAnnForm(currentAnn)
+    if (!authorized.value) {
+      if (adminVerified.value) {
+        authorized.value = true
+        checkingAuth.value = false
+      } else {
+        const me = await api.get<{ role?: string }>('/api/auth/me')
+        if (me?.role !== 'admin') {
+          checkingAuth.value = false
+          error.value = '无管理员访问权限'
+          await navigateTo('/', { replace: true })
+          return
+        }
+        adminVerified.value = true
+        authorized.value = true
+        checkingAuth.value = false
+      }
+    }
+    const results = await Promise.allSettled([
+      api.get('/api/admin/stats'),
+      api.get<{ rows: any[] }>(`/api/admin/feedback?status=${feedbackFilter.value}`),
+      api.get<{ rows: any[] }>('/api/admin/password-resets'),
+      api.get<{ rows: any[] }>('/api/admin/users'),
+      loadVisits(),
+      reloadAnnouncement(true),
+    ])
+    if (results[0].status === 'fulfilled') stats.value = results[0].value
+    if (results[1].status === 'fulfilled') feedback.value = results[1].value.rows
+    if (results[2].status === 'fulfilled') resets.value = results[2].value.rows
+    if (results[3].status === 'fulfilled') users.value = results[3].value.rows
+    if (results[5].status === 'fulfilled') syncAnnForm(results[5].value)
+    const firstErr = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+    if (firstErr) {
+      error.value = firstErr.reason?.message || '部分管理数据加载失败'
+    }
   } catch (e: any) {
+    checkingAuth.value = false
     error.value = e.message
   }
 }
@@ -178,7 +208,7 @@ onMounted(load)
 </script>
 
 <template>
-  <section class="space-y-5">
+  <section v-if="authorized" class="space-y-5">
     <h1 class="text-2xl font-bold text-fg-primary">管理后台</h1>
     <p v-if="error" class="text-sm text-danger-fg">{{ error }}</p>
 
@@ -459,4 +489,7 @@ onMounted(load)
       </ul>
     </div>
   </section>
+  <p v-else class="py-12 text-center text-sm text-fg-secondary">
+    {{ checkingAuth ? '正在验证管理员权限…' : (error || '无管理员访问权限') }}
+  </p>
 </template>

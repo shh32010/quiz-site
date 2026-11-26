@@ -35,13 +35,17 @@ public class QuestionService {
              )
              select string_agg(trim(coalesce(code, '') || ' ' || name), ' › ' order by depth desc)
                from anc) as "chapterPath",
-            (select substring(tc.content from '/qimg/[A-Za-z0-9._-]+')
-               from t_question tq join t_text_content tc on tc.id = tq.info_text_content_id
-              where tq.id = v_question_public.id) as "imageUrl",
-            (select string_agg(m[1], ',')
-               from t_question tq join t_text_content tc on tc.id = tq.info_text_content_id,
-                    regexp_matches(tc.content, '(/qimg/[A-Za-z0-9._-]+)', 'g') m
-              where tq.id = v_question_public.id) as "imageUrls"
+            case when v_question_public.has_image then (
+              select substring(tc.content from '/qimg/[A-Za-z0-9._-]+')
+                from t_question tq join t_text_content tc on tc.id = tq.info_text_content_id
+               where tq.id = v_question_public.id
+            ) end as "imageUrl",
+            case when v_question_public.has_image then (
+              select string_agg(m[1], ',')
+                from t_question tq join t_text_content tc on tc.id = tq.info_text_content_id,
+                     regexp_matches(tc.content, '(/qimg/[A-Za-z0-9._-]+)', 'g') m
+               where tq.id = v_question_public.id
+            ) end as "imageUrls"
             """;
 
     /** 题干关键词搜索（pg_trgm 索引加速）；可按知识点过滤 */
