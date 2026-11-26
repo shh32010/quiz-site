@@ -1,10 +1,22 @@
 <script setup lang="ts">
 // 真题卷详情：卷面分节
 import { buildPaperDetailJsonLd, toSafeJsonLd } from '~/utils/seo'
+import { resolveSsrResourceStatus } from '~/utils/route'
+import type { PaperDetailResponse } from '~/types/quiz'
+
+definePageMeta({
+  validate: route => /^[1-9]\d{0,8}$/.test(String(route.params.id)),
+})
 
 const route = useRoute()
 const id = computed(() => Number(route.params.id))
-const { data } = await useFetch<any>(() => `/api/papers/${id.value}`)
+const { data, error } = await useFetch<PaperDetailResponse>(() => `/api/papers/${id.value}`)
+const ssrStatus = resolveSsrResourceStatus(Boolean(data.value?.paper), error.value)
+
+if (import.meta.server && ssrStatus) {
+  const event = useRequestEvent()
+  if (event) setResponseStatus(event, ssrStatus)
+}
 
 useHead(() => ({
   title: data.value?.paper?.name ? `${data.value.paper.name} · 历年真题` : '真题详情',
@@ -32,7 +44,7 @@ useHead(() => ({
       </p>
       <p v-if="(data.paper.availableCount ?? data.paper.questionCount) < data.paper.questionCount"
          class="rounded-lg border border-warn-border bg-warn-bg px-3 py-2 text-xs text-warn-fg">
-        原卷有 {{ data.paper.questionCount - data.paper.availableCount }} 题暂不可练，进入练习后按可练题数计分；答题卡会显示实际题位。
+        原卷有 {{ data.paper.questionCount - (data.paper.availableCount ?? data.paper.questionCount) }} 题暂不可练，进入练习后按可练题数计分；答题卡会显示实际题位。
       </p>
       <NuxtLink v-if="data.paper.availableCount !== 0" :to="`/practice?mode=paper&target=${id}`"
                 class="inline-flex min-h-11 items-center rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-brand-hover">
@@ -50,6 +62,7 @@ useHead(() => ({
         </li>
       </ul>
     </template>
+    <p v-else-if="ssrStatus === 503" class="text-sm text-danger-fg">服务暂时繁忙，请稍后刷新重试。</p>
     <p v-else class="text-sm text-fg-secondary">试卷不存在。</p>
   </section>
 </template>

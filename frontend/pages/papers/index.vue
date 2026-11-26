@@ -1,19 +1,9 @@
 <script setup lang="ts">
 // 真题卷列表
 import { buildPaperListJsonLd, toSafeJsonLd } from '~/utils/seo'
+import type { PaperSummary } from '~/types/quiz'
 
-interface Paper {
-  id: number
-  name: string
-  subjectId: number
-  score: number
-  questionCount: number
-  suggestTime: number | null
-  availableCount?: number
-  availableScore?: number
-}
-
-const { data } = await useFetch<Paper[]>('/api/papers')
+const { data } = await useFetch<PaperSummary[]>('/api/papers')
 
 useHead(() => ({
   title: '历年真题 · 专转本计算机刷题',

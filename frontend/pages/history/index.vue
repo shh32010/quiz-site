@@ -1,6 +1,11 @@
 <script setup lang="ts">
 // 做题历史：当前用户的历史练习会话
 import { TYPE_TABS, MODE_LABEL, fmtTime, fmtDur } from '~/utils/constants'
+import type {
+  PracticeHistoryListResponse,
+  PracticeHistorySession,
+  PracticeResumeSession,
+} from '~/types/quiz'
 
 definePageMeta({ middleware: 'auth' })
 useHead({ title: '做题历史' })
@@ -8,8 +13,8 @@ const api = useApi()
 const ask = useConfirm()
 const toast = useToast()
 const clearing = ref(false)
-const rows = ref<any[]>([])
-const resume = ref<any>(null)
+const rows = ref<PracticeHistorySession[]>([])
+const resume = ref<PracticeResumeSession | null>(null)
 const total = ref(0)
 const totalAll = ref(0)
 const page = ref(1)
@@ -30,15 +35,15 @@ async function load(p = page.value) {
   error.value = ''
   try {
     const typeQuery = selectedType.value ? `&type=${selectedType.value}` : ''
-    const r = await api.get<any>(`/api/practice/history?page=${p}&size=${size}${typeQuery}`)
+    const r = await api.get<PracticeHistoryListResponse>(`/api/practice/history?page=${p}&size=${size}${typeQuery}`)
     rows.value = r.rows ?? []
     total.value = r.total ?? 0
     totalAll.value = r.totalAll ?? r.total ?? 0
     page.value = r.page ?? p
     typeCounts.value = Object.fromEntries(
-      (r.typeCounts ?? []).map((x: any) => [Number(x.type), Number(x.count)]))
-  } catch (e: any) {
-    error.value = e.message ?? '加载失败'
+      (r.typeCounts ?? []).map(x => [Number(x.type), Number(x.count)]))
+  } catch (e: unknown) {
+    error.value = e instanceof Error ? e.message : '加载失败'
   } finally {
     loading.value = false
   }
@@ -82,7 +87,7 @@ onMounted(async () => {
   load(1)
   if (!api.hasToken()) return
   try {
-    const r = await api.get<{ session: any }>('/api/practice/resume')
+    const r = await api.get<{ session: PracticeResumeSession | null }>('/api/practice/resume')
     resume.value = r.session
   } catch { /* 不影响历史列表 */ }
 })

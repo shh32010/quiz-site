@@ -310,13 +310,20 @@ class AiServiceTest {
         stubRegularAnsweredUser(jdbc, uid2, 2001, true);
         java.util.concurrent.CountDownLatch followerCheckedCache = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.atomic.AtomicInteger cacheReads = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicReference<String> persistedCache = new java.util.concurrent.atomic.AtomicReference<>();
+        when(jdbc.update(contains("insert into ai_explain_cache"), eq(2001), eq("explain"), anyString(), anyString()))
+                .thenAnswer(inv -> {
+                    persistedCache.set(inv.getArgument(2));
+                    return 1;
+                });
         when(jdbc.queryForList(contains("from ai_explain_cache"), eq(2001), eq("explain")))
                 .thenAnswer(inv -> {
                     // Leader 首次查 + Leader double-check 共 2 次；第 3 次说明 Follower 已进入缓存未命中路径即将挂载到 inflight
                     if (cacheReads.incrementAndGet() >= 3) {
                         followerCheckedCache.countDown();
                     }
-                    return List.of();
+                    String cached = persistedCache.get();
+                    return cached == null ? List.of() : List.of(Map.of("content", cached));
                 });
         when(jdbc.queryForList(contains("review_status = 'ok'"), eq(2001)))
                 .thenReturn(List.of(Map.of("stem", "并发题干", "option_json", "{}", "analysis", "解析")));
@@ -346,10 +353,21 @@ class AiServiceTest {
         try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
             var f1 = pool.submit(() -> service.explain(uid1, 2001, "explain"));
             assertThat(modelEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-            var f2 = pool.submit(() -> service.explain(uid2, 2001, "explain"));
+            java.util.concurrent.atomic.AtomicReference<Thread> followerThread = new java.util.concurrent.atomic.AtomicReference<>();
+            var f2 = pool.submit(() -> {
+                followerThread.set(Thread.currentThread());
+                return service.explain(uid2, 2001, "explain");
+            });
             assertThat(followerCheckedCache.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-            // 让出一次调度使 f2 完成 inflight.computeIfAbsent 挂载到 future.get
-            Thread.yield();
+            // 等待 Follower 线程实际进入 inflight future.get(...) 阻塞态后再放行 Leader，彻底消除线程调度抖动
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+            while (System.nanoTime() < deadline) {
+                Thread ft = followerThread.get();
+                if (ft != null && (ft.getState() == Thread.State.WAITING || ft.getState() == Thread.State.TIMED_WAITING)) {
+                    break;
+                }
+                Thread.onSpinWait();
+            }
             releaseModel.countDown();
 
             Map<String, Object> r1 = f1.get(5, java.util.concurrent.TimeUnit.SECONDS);

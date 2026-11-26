@@ -108,6 +108,8 @@ class AuthControllerTest {
         when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), anyList(), any()))
                 .thenAnswer(inv -> {
                     java.util.List<String> keys = inv.getArgument(1);
+                    String ttlArg = String.valueOf((Object) inv.getArgument(2));
+                    assertThat(ttlArg).isEqualTo("900");
                     String key = keys.getFirst();
                     return counter.computeIfAbsent(key, k -> new AtomicLong(0)).incrementAndGet();
                 });
@@ -153,5 +155,123 @@ class AuthControllerTest {
         when(otherIpReq.getHeader("X-Real-IP")).thenReturn("203.0.113.99");
         assertThat(controller.login(new AuthController.LoginReq("alice", "goodPass"), otherIpReq).getStatusCode())
                 .isEqualTo(HttpStatus.OK);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void registerAllowsUnverifiedDuplicateEmailButBlocksVerifiedEmailAndDuplicateUsername() {
+        UserRepository users = mock(UserRepository.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+        JwtService jwt = new JwtService("0123456789abcdef0123456789abcdef", 3600);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        EmailVerificationService verification = mock(EmailVerificationService.class);
+        HttpServletRequest req = mock(HttpServletRequest.class);
+        when(req.getHeader("X-Real-IP")).thenReturn("198.51.100.20");
+        when(encoder.encode(anyString())).thenReturn("hashed-pw");
+
+        AuthController controller = new AuthController(users, encoder, jwt, jdbc, verification);
+
+        // 1. 用户名已存在 -> 409
+        when(users.existsByUsernameIgnoreCase("taken_user")).thenReturn(true);
+        assertThat(controller.register(new AuthController.RegisterReq("taken_user", "secret123", null), req).getStatusCode())
+                .isEqualTo(HttpStatus.CONFLICT);
+
+        // 2. 已验证邮箱被占用 -> 409
+        when(users.existsByUsernameIgnoreCase("new_user")).thenReturn(false);
+        when(users.findFirstByEmailIgnoreCaseAndEmailVerifiedTrue("verified@example.com"))
+                .thenReturn(Optional.of(new User()));
+        assertThat(controller.register(new AuthController.RegisterReq("new_user", "secret123", "Verified@Example.com"), req).getStatusCode())
+                .isEqualTo(HttpStatus.CONFLICT);
+
+        // 3. 未验证邮箱允许注册（防止他人未验证抢占真实持有人邮箱），且触发发送验证信
+        when(users.findFirstByEmailIgnoreCaseAndEmailVerifiedTrue("shared@example.com"))
+                .thenReturn(Optional.empty());
+        when(verification.send(any(UUID.class), eq("shared@example.com"), eq("new_user"))).thenReturn(true);
+
+        ResponseEntity<?> okResp = controller.register(
+                new AuthController.RegisterReq("new_user", "secret123", "  Shared@Example.com "), req);
+        assertThat(okResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> body = (Map<String, Object>) okResp.getBody();
+        assertThat(body.get("username")).isEqualTo("new_user");
+        assertThat(body.get("emailVerificationSent")).isEqualTo(true);
+        assertThat(jwt.parse(String.valueOf(body.get("token")))).isNotNull();
+    }
+
+    @Test
+    void registerHandlesConcurrentUniqueConstraintAndOversizedPassword() {
+        UserRepository users = mock(UserRepository.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+        JwtService jwt = new JwtService("0123456789abcdef0123456789abcdef", 3600);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        EmailVerificationService verification = mock(EmailVerificationService.class);
+        HttpServletRequest req = mock(HttpServletRequest.class);
+        when(encoder.encode(anyString())).thenReturn("hashed");
+
+        AuthController controller = new AuthController(users, encoder, jwt, jdbc, verification);
+
+        // 超出 BCrypt 72 UTF-8 字节上限（如 30 个三字节汉字 = 90 字节）-> 400
+        String tooLongUtf8 = "中".repeat(30);
+        assertThat(controller.register(new AuthController.RegisterReq("u_long", tooLongUtf8, null), req).getStatusCode())
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+
+        // save 并发冲突抛 DataIntegrityViolationException -> 409
+        when(users.existsByUsernameIgnoreCase("race_user")).thenReturn(false);
+        when(users.save(any(User.class))).thenThrow(new org.springframework.dao.DataIntegrityViolationException("dup"));
+        assertThat(controller.register(new AuthController.RegisterReq("race_user", "secret123", null), req).getStatusCode())
+                .isEqualTo(HttpStatus.CONFLICT);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void bindEmailStagesPendingEmailUnbindsOnBlankAndRejectsWrongPasswordOrTakenVerifiedEmail() {
+        UserRepository users = mock(UserRepository.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+        JwtService jwt = new JwtService("0123456789abcdef0123456789abcdef", 3600);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        EmailVerificationService verification = mock(EmailVerificationService.class);
+        when(encoder.encode(anyString())).thenReturn("dummy");
+
+        UUID uid = UUID.randomUUID();
+        User u = new User();
+        u.setId(uid);
+        u.setUsername("bob");
+        u.setPasswordHash("bob-hash");
+        u.setEmail("old@example.com");
+        u.setEmailVerified(true);
+
+        when(users.findById(uid)).thenReturn(Optional.of(u));
+        when(encoder.matches("wrongPw", "bob-hash")).thenReturn(false);
+        when(encoder.matches("rightPw", "bob-hash")).thenReturn(true);
+
+        AuthController controller = new AuthController(users, encoder, jwt, jdbc, verification);
+
+        // 1. 当前密码错误 -> 403
+        assertThat(controller.bindEmail(uid, new AuthController.BindEmailReq("wrongPw", "new@example.com")).getStatusCode())
+                .isEqualTo(HttpStatus.FORBIDDEN);
+
+        // 2. 他人已验证邮箱 -> 409
+        User other = new User();
+        other.setId(UUID.randomUUID());
+        when(users.findFirstByEmailIgnoreCaseAndEmailVerifiedTrue("taken@example.com")).thenReturn(Optional.of(other));
+        assertThat(controller.bindEmail(uid, new AuthController.BindEmailReq("rightPw", "taken@example.com")).getStatusCode())
+                .isEqualTo(HttpStatus.CONFLICT);
+
+        // 3. 换绑新邮箱：保留原已验证 email，仅写入 pendingEmail 并发送验证信
+        when(users.findFirstByEmailIgnoreCaseAndEmailVerifiedTrue("next@example.com")).thenReturn(Optional.empty());
+        when(verification.send(uid, "next@example.com", "bob")).thenReturn(true);
+        ResponseEntity<?> stageResp = controller.bindEmail(uid, new AuthController.BindEmailReq("rightPw", " Next@Example.com "));
+        assertThat(stageResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> stageBody = (Map<String, Object>) stageResp.getBody();
+        assertThat(stageBody.get("email")).isEqualTo("old@example.com");
+        assertThat(stageBody.get("pendingEmail")).isEqualTo("next@example.com");
+        assertThat(stageBody.get("mailSent")).isEqualTo(true);
+
+        // 4. 传空字符串解绑邮箱并作废旧验证令牌
+        ResponseEntity<?> unbindResp = controller.bindEmail(uid, new AuthController.BindEmailReq("rightPw", "   "));
+        assertThat(unbindResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(u.getEmail()).isNull();
+        assertThat(u.getEmailVerified()).isFalse();
+        assertThat(u.getPendingEmail()).isNull();
+        verify(verification).invalidate(uid);
     }
 }

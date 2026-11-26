@@ -1,0 +1,19 @@
+# 归档路径：/etc/systemd/system/quiz-frontend.service（脱敏模板）
+# 仅绑定本机回环地址 127.0.0.1:3100，外部流量统一经同机 Nginx 反代接入。
+
+[Unit]
+Description=Quiz Frontend (Nuxt 3)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/quiz-frontend
+Environment=HOST=127.0.0.1
+Environment=PORT=3100
+Environment=NODE_ENV=production
+ExecStart=/usr/local/bin/node /opt/quiz-frontend/.output/server/index.mjs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

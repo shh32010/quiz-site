@@ -15,7 +15,18 @@ import {
   type SectionRef,
 } from '~/utils/knowledge'
 
-definePageMeta({ layout: 'immersive' })
+import { resolveSsrResourceStatus } from '~/utils/route'
+import type {
+  KnowledgeLegacyKp,
+  KnowledgeProgressResponse,
+  KnowledgeSectionMeta,
+  KnowledgeSectionPayload,
+} from '~/types/quiz'
+
+definePageMeta({
+  layout: 'immersive',
+  validate: route => /^[1-9]\d{0,8}$/.test(String(route.params.id)),
+})
 
 const route = useRoute()
 const router = useRouter()
@@ -39,14 +50,20 @@ let lastRemoteSync = 0
 
 const [{ data: tree }, { data: payload, error: loadError }] = await Promise.all([
   useFetch<KNode[]>('/api/knowledge/tree'),
-  useFetch<any>(() => `/api/knowledge/section/${id.value}`, {
+  useFetch<KnowledgeSectionPayload>(() => `/api/knowledge/section/${id.value}`, {
     query: { page: part, size },
   }),
 ])
 
-const section = computed<any>(() => payload.value?.section ?? null)
+const section = computed<KnowledgeSectionMeta | null>(() => payload.value?.section ?? null)
 const entries = computed<KbEntry[]>(() => payload.value?.entries ?? [])
-const kps = computed<any[]>(() => payload.value?.kps ?? [])
+const kps = computed<KnowledgeLegacyKp[]>(() => payload.value?.kps ?? [])
+const ssrStatus = resolveSsrResourceStatus(Boolean(section.value), loadError.value)
+
+if (import.meta.server && ssrStatus) {
+  const event = useRequestEvent()
+  if (event) setResponseStatus(event, ssrStatus)
+}
 
 const flat = computed(() => flattenSections(tree.value ?? []))
 const index = computed(() => flat.value.findIndex(item => item.id === id.value))
@@ -89,7 +106,7 @@ const isChapterFirstSection = computed<boolean>(() => {
     'B1-1.1', 'B2-2.1', 'B3-3.1', 'B4-4.1', 'B5-5.1', 'B6-6.1', 'B7-7.1',
     'S1-1', 'S2-1', 'S3-1', 'S4-1', 'S5-1', 'S6-1'
   ]
-  return firstSectionCodes.includes(section.value.code)
+  return Boolean(section.value.code && firstSectionCodes.includes(section.value.code))
 })
 
 const currentChapterIntro = computed(() => {
@@ -226,7 +243,7 @@ async function loadPreferences() {
 
   if (api.hasToken()) {
     try {
-      const remote = await api.get<any>('/api/knowledge/progress')
+      const remote = await api.get<KnowledgeProgressResponse>('/api/knowledge/progress')
       const rows = Array.isArray(remote?.rows) ? remote.rows : []
       // 已登录以服务端进度记录为权威源，确保另一端取消「已学」也能同步生效
       const merged = new Set(learnedSections.value)
@@ -475,7 +492,8 @@ watch(section, (value) => {
 
       <main ref="mainContentRef" class="min-w-0 lg:max-w-3xl 2xl:max-w-4xl 2xl:justify-self-center">
         <div v-if="loadError || !section" class="rounded-xl border border-line-subtle bg-surface-card px-5 py-8 text-sm text-fg-secondary">
-          没有找到这一节。<NuxtLink :to="courseCode ? `/knowledge/course/${courseCode}` : '/knowledge'" class="text-brand hover:underline">返回目录</NuxtLink>
+          {{ ssrStatus === 503 ? '讲义加载暂时失败，请稍后刷新重试。' : '没有找到这一节。' }}
+          <NuxtLink :to="courseCode ? `/knowledge/course/${courseCode}` : '/knowledge'" class="text-brand hover:underline">返回目录</NuxtLink>
         </div>
 
         <template v-else>

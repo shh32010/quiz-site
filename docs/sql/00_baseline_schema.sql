@@ -1,6 +1,6 @@
 -- ============================================================================
 -- quiz-site 生产数据库纯净结构基线（Baseline Schema）
--- 导出基线日期：2026-11-25（PostgreSQL 17，P1 索引与讲义检索下沉迁移后，不含业务数据与临时备份表）
+-- 导出基线日期：2026-11-26（PostgreSQL 17，P1/P2 全量索引、检索与金标触发器迁移后，不含业务数据与临时备份表）
 -- 用途：新环境空库初始化、灾备恢复对照及本地/CI 测试环境建库参考
 -- ============================================================================
 
@@ -436,6 +436,7 @@ end $$;
 
 CREATE FUNCTION public.protect_gold_question() RETURNS trigger
     LANGUAGE plpgsql
+    SET search_path TO 'public'
     AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -454,6 +455,8 @@ BEGIN
            OR NEW.question_type IS DISTINCT FROM OLD.question_type
            OR NEW.score IS DISTINCT FROM OLD.score
            OR NEW.blank_count IS DISTINCT FROM OLD.blank_count
+           OR NEW.info_text_content_id IS DISTINCT FROM OLD.info_text_content_id
+           OR NEW.has_image IS DISTINCT FROM OLD.has_image
            OR NEW.review_status IS DISTINCT FROM OLD.review_status
            OR NEW.deleted IS DISTINCT FROM OLD.deleted
         THEN
@@ -2093,7 +2096,7 @@ CREATE TRIGGER trg_kb_revision_propagate_search_text AFTER INSERT OR UPDATE OF s
 -- Name: t_question trg_protect_gold_question; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER trg_protect_gold_question BEFORE DELETE OR UPDATE ON public.t_question FOR EACH ROW EXECUTE FUNCTION public.protect_gold_question();
+CREATE TRIGGER trg_protect_gold_question BEFORE DELETE OR UPDATE ON public.t_question FOR EACH ROW WHEN ((old.is_golden IS TRUE)) EXECUTE FUNCTION public.protect_gold_question();
 
 
 --

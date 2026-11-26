@@ -2,12 +2,22 @@
 // 课程/技能目录：章 → 节，进入节阅读器，支持跨设备阅读进度合并
 import { ALL_COURSES } from '~/utils/constants'
 import { rootsFor, type KNode } from '~/utils/knowledge'
+import type { KnowledgeProgressResponse } from '~/types/quiz'
+
+definePageMeta({
+  validate: route => /^(?:[AB]|S[1-6])$/i.test(String(route.params.course)),
+})
 
 const route = useRoute()
 const api = useApi()
 const course = computed(() => String(route.params.course ?? '').toUpperCase())
 const courseInfo = computed(() => ALL_COURSES.find(item => item.code === course.value) ?? null)
 const { data: tree, error } = await useFetch<KNode[]>('/api/knowledge/tree')
+
+if (import.meta.server && !courseInfo.value) {
+  const event = useRequestEvent()
+  if (event) setResponseStatus(event, 404)
+}
 
 useHead(() => ({ title: courseInfo.value ? `${courseInfo.value.name} · 知识点` : '知识点目录' }))
 
@@ -36,7 +46,7 @@ onMounted(async () => {
 
   if (api.hasToken()) {
     try {
-      const remote = await api.get<any>('/api/knowledge/progress')
+      const remote = await api.get<KnowledgeProgressResponse>('/api/knowledge/progress')
       const rows = Array.isArray(remote?.rows) ? remote.rows : []
       // 已登录以服务端记录为准，支持跨端取消「已学」同步
       const merged = new Set(learned.value)

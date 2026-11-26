@@ -1,11 +1,17 @@
 <script setup lang="ts">
 // 旧知识点深链：/knowledge?kp=123 或 /knowledge/kp/123 → 所在节锚点（保留 ?hl= 高亮词）
 import type { KNode } from '~/utils/knowledge'
+import { resolveSsrResourceStatus } from '~/utils/route'
+import type { KnowledgePointDetail } from '~/types/quiz'
+
+definePageMeta({
+  validate: route => /^[1-9]\d{0,8}$/.test(String(route.params.id)),
+})
 
 const route = useRoute()
 const id = computed(() => Number(route.params.id))
-const [{ data: kp }, { data: tree }] = await Promise.all([
-  useFetch<any>(() => `/api/knowledge/${id.value}`),
+const [{ data: kp, error: kpError }, { data: tree }] = await Promise.all([
+  useFetch<KnowledgePointDetail>(() => `/api/knowledge/${id.value}`),
   useFetch<KNode[]>('/api/knowledge/tree'),
 ])
 
@@ -38,6 +44,10 @@ if (sectionId.value) {
     replace: true,
     redirectCode: 302,
   })
+} else if (import.meta.server) {
+  const ssrStatus = resolveSsrResourceStatus(Boolean(kp.value), kpError.value)
+  const event = useRequestEvent()
+  if (ssrStatus && event) setResponseStatus(event, ssrStatus)
 }
 </script>
 

@@ -177,4 +177,41 @@ class GuestControllerTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("答案过长");
     }
+
+    @Test
+    void authenticatedContextReusesGrantedAuthoritiesWithoutQueryingProfilesTable() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        stubJudge(jdbc);
+        AtomicInteger luaCalls = new AtomicInteger(0);
+        StringRedisTemplate redis = scriptableSetRedis(luaCalls);
+        HttpServletRequest req = mock(HttpServletRequest.class);
+        UUID vipId = UUID.randomUUID();
+        UUID userId = UUID.randomUUID();
+
+        GuestController controller = new GuestController(jdbc, new ObjectMapper(), redis);
+        try {
+            // 1. SecurityContext 已持有 ROLE_UNLIMITED：免限放行且不查 profiles 表
+            org.springframework.security.core.context.SecurityContextHolder.getContext().setAuthentication(
+                    new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                            vipId, null, List.of(
+                                    new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_USER"),
+                                    new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_UNLIMITED"))));
+            assertThat(controller.answer(vipId, new GuestController.Req(88, "A"), req).getStatusCode())
+                    .isEqualTo(HttpStatus.OK);
+            assertThat(luaCalls.get()).isEqualTo(0);
+
+            // 2. SecurityContext 已持有普通 ROLE_USER：走 Redis 200 题限额且同样不重复查 profiles 表
+            org.springframework.security.core.context.SecurityContextHolder.getContext().setAuthentication(
+                    new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                            userId, null, List.of(
+                                    new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_USER"))));
+            assertThat(controller.answer(userId, new GuestController.Req(89, "A"), req).getStatusCode())
+                    .isEqualTo(HttpStatus.OK);
+            assertThat(luaCalls.get()).isEqualTo(1);
+
+            verify(jdbc, never()).queryForList(contains("from profiles"), any(UUID.class));
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder.clearContext();
+        }
+    }
 }

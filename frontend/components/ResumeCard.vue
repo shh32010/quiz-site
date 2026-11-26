@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /** 首页/历史页的「继续上次练习」卡片 */
 import { MODE_LABEL } from '~/utils/constants'
+import type { PracticeResumeSession } from '~/types/quiz'
 
-const props = defineProps<{ session: any }>()
+const props = defineProps<{ session: PracticeResumeSession }>()
 const percent = computed(() => {
   const total = Number(props.session?.questionCount ?? 0)
   const answered = Number(props.session?.answeredCount ?? 0)

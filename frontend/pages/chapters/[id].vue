@@ -2,6 +2,18 @@
 // 章节下的题目列表（含子孙章节）
 import { TYPE_LABEL, TYPE_TABS } from '~/utils/constants'
 import { calcChapterComposeMinutes } from '~/utils/practice'
+import { resolveSsrResourceStatus } from '~/utils/route'
+import type { ChapterDetail, QuestionListResponse, QuestionSummaryRow } from '~/types/quiz'
+
+// 支持正整数章节 ID 与负整数虚拟“综合题”节点 ID（-100000 - rootId，恒 <= -100001）
+definePageMeta({
+  validate: (route) => {
+    const raw = String(route.params.id)
+    if (!/^-?[1-9]\d{0,8}$/.test(raw)) return false
+    const n = Number(raw)
+    return n > 0 || n <= -100001
+  },
+})
 
 const route = useRoute()
 const router = useRouter()
@@ -16,8 +28,8 @@ const page = computed(() => Number(route.query.page) || 1)
 const type = computed(() => Number(route.query.type) || 0)
 const chapterId = computed(() => Number(route.params.id))
 
-const [{ data }, { data: chapterInfo }] = await Promise.all([
-  useFetch<any>('/api/questions', {
+const [{ data }, { data: chapterInfo, error: chapterError }] = await Promise.all([
+  useFetch<QuestionListResponse>('/api/questions', {
     query: {
       chapter: chapterId,
       page,
@@ -25,8 +37,14 @@ const [{ data }, { data: chapterInfo }] = await Promise.all([
       type: computed(() => type.value || undefined),
     },
   }),
-  useFetch<any>(() => `/api/chapters/${chapterId.value}`),
+  useFetch<ChapterDetail>(() => `/api/chapters/${chapterId.value}`),
 ])
+
+if (import.meta.server) {
+  const ssrStatus = resolveSsrResourceStatus(Boolean(chapterInfo.value), chapterError.value)
+  const event = useRequestEvent()
+  if (ssrStatus && event) setResponseStatus(event, ssrStatus)
+}
 const chapterLevel = computed(() => Number(chapterInfo.value?.level))
 const isPractical = computed(() => Number(chapterInfo.value?.subjectId) === 5)
 const canCompose = computed(() => chapterLevel.value === 1 || chapterLevel.value === 2)
@@ -43,7 +61,7 @@ const composeScore = computed(() =>
 
 const totalPages = computed(() => Math.max(1, Math.ceil((data.value?.total ?? 0) / 50)))
 const typeMap = computed<Record<number, number>>(() =>
-  Object.fromEntries((data.value?.typeCounts ?? []).map((x: any) => [Number(x.type), Number(x.count)])))
+  Object.fromEntries((data.value?.typeCounts ?? []).map(x => [Number(x.type), Number(x.count)])))
 const allCount = computed(() =>
   Object.values(typeMap.value).reduce((s, n) => s + n, 0))
 const actualComposeCount = computed(() => {
@@ -80,7 +98,7 @@ const chapterTitle = computed(() =>
 const chapterPath = computed(() =>
   data.value?.rows?.[0]?.chapterPath || '')
 
-const pageRows = computed<any[]>(() => data.value?.rows ?? [])
+const pageRows = computed<QuestionSummaryRow[]>(() => data.value?.rows ?? [])
 const pageWrongCount = computed(() => pageRows.value.filter(q => Boolean(wrongMap.value[q.id])).length)
 const pageFavCount = computed(() => pageRows.value.filter(q => Boolean(favMap.value[q.id])).length)
 const displayRows = computed(() => {
@@ -119,8 +137,8 @@ async function composeChapter() {
       toast.show(`本章共 ${r.count} 题，不足 ${composeCount.value} 题，已全部加入`, 'warn')
     }
     router.push(`/practice?session=${r.sessionId}`)
-  } catch (e: any) {
-    composeError.value = e.message ?? '组卷失败，请重试'
+  } catch (e: unknown) {
+    composeError.value = e instanceof Error ? e.message : '组卷失败，请重试'
   } finally {
     composing.value = false
   }

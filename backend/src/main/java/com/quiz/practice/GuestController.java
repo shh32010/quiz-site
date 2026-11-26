@@ -9,7 +9,10 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.Duration;
@@ -109,10 +112,7 @@ public class GuestController {
     private String checkDailyQuota(UUID uid, int questionId, HttpServletRequest request) {
         String day = LocalDate.now(SHANGHAI).toString().replace("-", "");
         if (uid != null) {
-            List<Map<String, Object>> rows = jdbc.queryForList(
-                    "select role from profiles where id = ?", uid);
-            Object role = rows.isEmpty() ? null : rows.getFirst().get("role");
-            if ("admin".equals(role) || "unlimited".equals(role)) {
+            if (isUnlimitedOrAdmin(uid)) {
                 return null;
             }
             String key = "quiz:guest:u:" + uid + ":" + day;
@@ -125,6 +125,21 @@ public class GuestController {
         return tryAcquire(key, day, questionId, GUEST_DAILY_LIMIT)
                 ? null
                 : "游客今日试做已达 20 题上限，登录后可继续练习";
+    }
+
+    /** 优先复用 JwtAuthFilter 注入的权限集合，省去每次随堂自测重复查 profiles 表 */
+    private boolean isUnlimitedOrAdmin(UUID uid) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && uid.equals(auth.getPrincipal())
+                && auth.getAuthorities() != null && !auth.getAuthorities().isEmpty()) {
+            return auth.getAuthorities().stream()
+                    .map(GrantedAuthority::getAuthority)
+                    .anyMatch(a -> "ROLE_ADMIN".equals(a) || "ROLE_UNLIMITED".equals(a));
+        }
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "select role from profiles where id = ?", uid);
+        Object role = rows.isEmpty() ? null : rows.getFirst().get("role");
+        return "admin".equals(role) || "unlimited".equals(role);
     }
 
     /** 使用 Redis Lua 脚本原子登记去重题号；Redis 异常自动降级本地有界表 */

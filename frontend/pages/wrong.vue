@@ -11,6 +11,7 @@ import {
   resolveWrongTotalPages,
   type WrongStatusFilter,
 } from '~/utils/wrong'
+import type { WrongPrintRow } from '~/types/quiz'
 
 definePageMeta({ middleware: 'auth' })
 
@@ -122,7 +123,7 @@ const canPracticeFiltered = computed(() =>
 )
 
 const printing = ref(false)
-const printRows = ref<any[]>([])
+const printRows = ref<WrongPrintRow[]>([])
 
 /** 按当前筛选条件从服务端加载可打印错题并调起浏览器打印（使用 Toast 提示，不覆盖主列表状态） */
 async function printPage() {
@@ -133,10 +134,10 @@ async function printPage() {
     if (statusFilter.value !== 'all') params.set('status', statusFilter.value)
     if (selectedType.value > 0) params.set('type', String(selectedType.value))
     const qs = params.toString()
-    const r = await api.get<{ rows: any[] }>(`/api/wrong/print${qs ? `?${qs}` : ''}`)
+    const r = await api.get<{ rows: WrongPrintRow[] }>(`/api/wrong/print${qs ? `?${qs}` : ''}`)
     printRows.value = r.rows ?? []
-  } catch (e: any) {
-    toast.show(e?.message ?? '打印数据加载失败', 'error')
+  } catch (e: unknown) {
+    toast.show(e instanceof Error ? e.message : '打印数据加载失败', 'error')
     return
   } finally {
     printing.value = false

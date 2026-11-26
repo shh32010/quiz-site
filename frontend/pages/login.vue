@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 登录 / 注册（同一个页面切换）
 // 登录支持用户名或邮箱；注册时邮箱选填，但会提醒绑定
-import { validateRegisterPassword } from '~/utils/auth'
+import { safeRedirect, validateRegisterPassword } from '~/utils/auth'
 
 const api = useApi()
 const auth = useAuth()
@@ -30,14 +30,7 @@ watch(mode, () => {
 })
 watch(email, () => { if (email.value.trim()) warnNoEmail.value = false })
 
-/** 只接受站内路径，防止 redirect 被用来跳外站 */
-function safeRedirect(raw: unknown): string {
-  const s = String(raw ?? '')
-  if (!s.startsWith('/') || s.startsWith('//') || s.includes('\\')) return '/'
-  if (s === '/login' || s.startsWith('/login?')) return '/'
-  return s
-}
-const redirect = computed(() => safeRedirect(route.query.redirect))
+const redirect = computed(() => safeRedirect(Array.isArray(route.query.redirect) ? route.query.redirect[0] : route.query.redirect))
 
 async function submit() {
   error.value = ''

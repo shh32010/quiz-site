@@ -1,8 +1,8 @@
 -- 每周数据巡检（只读）
--- 用法：sudo -u postgres psql -d quiz -f /opt/quiz-v2/scripts/ops/weekly_patrol.sql
+-- 用法：sudo -u postgres psql -d quiz -f /opt/quiz-site/scripts/ops/weekly_patrol.sql
 \pset pager off
 
--- 1. 近 7 天考生报错（按题目聚合，待处理优先）
+-- 1. 近 7 天考生待处理报错（按题目聚合，生产状态枚举为 open / handled）
 select f.question_id,
        count(*) as reports,
        min(f.created_at) as first_report,
@@ -11,12 +11,13 @@ select f.question_id,
        left(max(f.content), 120) as sample
   from feedback f
  where f.created_at >= now() - interval '7 days'
-   and coalesce(f.status, 'pending') <> 'ignored'
+   and f.status = 'open'
+   and f.question_id is not null
  group by f.question_id
  order by reports desc, last_report desc
  limit 50;
 
--- 2. 近 30 天“作答 >= 10 次且错误率 >= 85%”的题
+-- 2. 近 30 天“有效作答 >= 10 次且错误率 >= 85%”的题（排除已软删作答记录）
 select a.question_id,
        count(*) as attempts,
        count(*) filter (where not a.is_correct) as wrong,
@@ -26,6 +27,7 @@ select a.question_id,
   from practice_answer a
   join t_question q on q.id = a.question_id
  where a.answered_at >= now() - interval '30 days'
+   and a.deleted_at is null
    and not q.deleted
  group by a.question_id
 having count(*) >= 10

@@ -1,6 +1,6 @@
 # `docs/` 目录索引
 
-**最后整理**：2026-11-18
+**最后整理**：2026-11-26
 
 ---
 
@@ -58,6 +58,8 @@ docs/
 | [`sql/schema_role_unlimited_20261031.sql`](sql/schema_role_unlimited_20261031.sql) | `profiles.role` 新增 `unlimited` 免限角色 |
 | [`sql/schema_site_announcement_20261102.sql`](sql/schema_site_announcement_20261102.sql) | 站内公告表 `site_announcement`（支持 `/admin` 在线热更新） |
 | [`sql/schema_soft_delete_and_ai_mode_20261124.sql`](sql/schema_soft_delete_and_ai_mode_20261124.sql) | 软删除跨层一致性加固（恢复重置 `wrong_count`、复盘/组卷过滤 `deleted_at`）及 AI `guide_v2` 约束扩充 |
+| [`sql/schema_p1_indexes_and_kb_20261125.sql`](sql/schema_p1_indexes_and_kb_20261125.sql) | `ai_quota_refund()` 失败退额函数、`kb_entry.search_text` 双触发器与 8 个核心覆盖/部分唯一索引 |
+| [`sql/schema_p2_gold_trigger_20261126.sql`](sql/schema_p2_gold_trigger_20261126.sql) | 金标触发器 `WHEN (OLD.is_golden IS TRUE)` 行级裁剪与 `info_text_content_id` 保护升级 |
 
 ---
 
@@ -70,8 +72,9 @@ docs/
 | [`nginx/quiz-security-headers.conf`](nginx/quiz-security-headers.conf) | HSTS / nosniff / X-Frame-Options / Referrer-Policy |
 | [`nginx/nginx-quiz-rate.conf`](nginx/nginx-quiz-rate.conf)、[`nginx/nginx-quiz-rate-locations.conf`](nginx/nginx-quiz-rate-locations.conf) | 接口限流区与 location 规则 |
 | [`ops/backup-cron.sh`](ops/backup-cron.sh) | 服务器每日 03:00 数据库 dump 与每周图片备份脚本 |
-| [`ops/verify_data.py`](ops/verify_data.py)、[`ops/knowledge_audit_20261028.sql`](ops/knowledge_audit_20261028.sql) | 题库/知识点/章节只读一致性校验与内容审计查询 |
-| [`ops/final_check.sh`](ops/final_check.sh)、[`ops/test_practice.sh`](ops/test_practice.sh) | 部署后接口冒烟检查脚本 |
+| [`ops/verify_data.py`](ops/verify_data.py)、[`ops/knowledge_audit_20261028.sql`](ops/knowledge_audit_20261028.sql)、[`../scripts/ops/weekly_patrol.sql`](../scripts/ops/weekly_patrol.sql) | 题库/知识点/章节只读一致性校验、内容审计与每周报错/高错题巡检查询 |
+| [`ops/final_check.sh`](ops/final_check.sh)、[`ops/test_practice.sh`](ops/test_practice.sh) | 部署后接口冒烟检查脚本（含 HTTP 状态码强断言） |
+| [`ops/systemd/quiz-backend.service`](ops/systemd/quiz-backend.service)、[`ops/systemd/quiz-frontend.service`](ops/systemd/quiz-frontend.service) | 生产 systemd 服务单元脱敏归档模板 |
 | [`ops/ops_20261024.md`](ops/ops_20261024.md) | 2026-10-24 数据库索引、权限、`pg_stat_statements` 加固记录 |
 
 ---

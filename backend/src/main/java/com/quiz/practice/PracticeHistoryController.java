@@ -143,11 +143,11 @@ public class PracticeHistoryController {
                        q.question_type as "questionType", q.stem, q.score,
                        q.blank_count as "blankCount", q.correct, q.analysis,
                        q.qc_grade as "qcGrade",
-                       (select substring(tc.content from '/qimg/[A-Za-z0-9._-]+')
-                          from t_text_content tc where tc.id = q.info_text_content_id) as "imageUrl",
-                       (select string_agg(m[1], ',')
+                       case when q.has_image then (select substring(tc.content from '/qimg/[A-Za-z0-9._-]+')
+                          from t_text_content tc where tc.id = q.info_text_content_id) end as "imageUrl",
+                       case when q.has_image then (select string_agg(m[1], ',')
                           from t_text_content tc, regexp_matches(tc.content, '(/qimg/[A-Za-z0-9._-]+)', 'g') m
-                         where tc.id = q.info_text_content_id) as "imageUrls"
+                         where tc.id = q.info_text_content_id) end as "imageUrls"
                   from practice_answer a
                   join t_question q on q.id = a.question_id
                  where a.session_id = ? and a.user_id = ? and a.deleted_at is null

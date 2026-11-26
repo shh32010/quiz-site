@@ -25,16 +25,37 @@ import pymupdf
 DEFAULT_PDF = "private/reference/Mineru-知识点笔记/理论复习.pdf"
 DEFAULT_OUT = "private/agy-context/ocr22_theory_pages.jsonl"
 
+CODE_FONT_KEYWORDS = (
+    "consolas",
+    "courier",
+    "mono",
+    "menlo",
+    "monaco",
+    "cascadia",
+    "firacode",
+    "sourcecode",
+    "lucidaconsole",
+)
+
+
+def is_code_span(span: dict) -> bool:
+    """判断 PyMuPDF span 是否属于等宽代码字体（flags bit 3 为 monospace，或字体名命中代码字体族）。"""
+    if int(span.get("flags", 0)) & 8:
+        return True
+    font_name = str(span.get("font", "")).lower().replace(" ", "").replace("-", "")
+    return any(kw in font_name for kw in CODE_FONT_KEYWORDS)
+
+
 # 颜色归类：R/G/Y/B/K
-def classify(rgb: int) -> str:
-    """把 span 的 sRGB 整数转成颜色码。"""
+def classify(rgb: int, *, is_code: bool = False) -> str:
+    """把 span 的 sRGB 整数转成颜色码；排除等宽代码字体中的绿色着色（如 #538135）误判为绿色重点。"""
     r = (rgb >> 16) & 0xFF
     g = (rgb >> 8) & 0xFF
     b = rgb & 0xFF
     if r > 150 and g < 110 and b < 110:
         return "R"
     if g > 110 and r < 110 and b < 110:
-        return "G"
+        return "K" if is_code else "G"
     if r > 170 and g > 130 and b < 110:
         return "Y"
     if b > 120 and r < 120 and g < 160:
@@ -46,13 +67,16 @@ def parse_pages(spec: str | None, total: int) -> list[int]:
     if not spec:
         return list(range(total))
     pages: list[int] = []
-    for part in spec.split(","):
-        part = part.strip()
-        if "-" in part:
-            a, b = part.split("-", 1)
-            pages.extend(range(int(a) - 1, int(b)))
-        elif part:
-            pages.append(int(part) - 1)
+    try:
+        for part in spec.split(","):
+            part = part.strip()
+            if "-" in part:
+                a, b = part.split("-", 1)
+                pages.extend(range(int(a) - 1, int(b)))
+            elif part:
+                pages.append(int(part) - 1)
+    except ValueError as exc:
+        raise SystemExit(f"页码参数格式错误（示例：17-19 或 17,18,20）：{spec}") from exc
     return [p for p in pages if 0 <= p < total]
 
 
@@ -67,29 +91,30 @@ def extract_page(page) -> dict:
                 text = span.get("text", "")
                 if not text:
                     continue
-                color = classify(int(span.get("color", 0)))
+                color = classify(int(span.get("color", 0)), is_code=is_code_span(span))
                 text_parts.append(text)
                 # 合并相邻同色 span
                 if runs and runs[-1][0] == color:
                     runs[-1][1] += text
                 else:
                     runs.append([color, text])
-            text = "".join(text_parts).strip()
+            full_text = "".join(text_parts)
+            text = full_text.strip()
             if not text:
                 continue
             # 去掉首尾空白后的 run 也要对齐，简单处理：整体 strip 时同步裁剪首尾 run
-            if text != "".join(text_parts):
-                lead = len("".join(text_parts)) - len("".join(text_parts).lstrip())
-                trail = len("".join(text_parts)) - len("".join(text_parts).rstrip())
+            if text != full_text:
+                lead = len(full_text) - len(full_text.lstrip())
+                trail = len(full_text) - len(full_text.rstrip())
                 trimmed = []
                 pos = 0
                 for color, seg in runs:
                     start, end = pos, pos + len(seg)
                     pos = end
                     lo = max(start, lead)
-                    hi = min(end, len("".join(text_parts)) - trail)
+                    hi = min(end, len(full_text) - trail)
                     if hi > lo:
-                        trimmed.append([color, "".join(text_parts)[lo:hi]])
+                        trimmed.append([color, full_text[lo:hi]])
                 runs = trimmed
             lines.append({"text": text, "runs": runs})
     return {

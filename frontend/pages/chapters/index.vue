@@ -1,16 +1,9 @@
 <script setup lang="ts">
 // 章节树：理论按课程 A/B 分组，实操按技能一~六；未归类节点单独折叠
 import { THEORY_COURSES as COURSES, SKILLS } from '~/utils/constants'
+import type { ChapterProgressRow, ChapterTreeNode } from '~/types/quiz'
 
-interface Node {
-  id: number
-  subjectId: number
-  code: string | null
-  name: string
-  level: number
-  questionCount: number
-  children: Node[]
-}
+type Node = ChapterTreeNode
 
 const [{ data: theory }, { data: practical }] = await Promise.all([
   useFetch<Node[]>('/api/chapters/tree', { query: { subject: 4 } }),
@@ -24,7 +17,7 @@ const progress = ref<Record<string, { answered: number; total: number; pct: numb
 onMounted(async () => {
   if (!api.hasToken()) return
   try {
-    const rows = await api.get<any[]>('/api/report/chapters')
+    const rows = await api.get<ChapterProgressRow[]>('/api/report/chapters')
     const map: Record<string, { answered: number; total: number; pct: number }> = {}
     for (const r of rows ?? []) {
       if (!r.code) continue

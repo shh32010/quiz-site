@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 首页：入口导航 + 题库概况
 import { ALL_COURSES as COURSE_META } from '~/utils/constants'
-
+import type { ChapterTreeNode, PaperSummary, PracticeResumeSession } from '~/types/quiz'
 import { buildHomeJsonLd, toSafeJsonLd } from '~/utils/seo'
 
 useHead({
@@ -11,14 +11,14 @@ useHead({
 
 const { loggedIn } = useAuth()
 const api = useApi()
-const resume = ref<any>(null)
+const resume = ref<PracticeResumeSession | null>(null)
 const totalProgress = ref<{ total: number; answered: number; pct: number } | null>(null)
 
 onMounted(async () => {
   if (!api.hasToken()) return
   try {
     const [r, p] = await Promise.all([
-      api.get<{ session: any }>('/api/practice/resume'),
+      api.get<{ session: PracticeResumeSession | null }>('/api/practice/resume'),
       api.get<{ total: number; answered: number; pct: number }>('/api/report/progress'),
     ])
     resume.value = r.session
@@ -26,20 +26,10 @@ onMounted(async () => {
   } catch { /* 未登录/网络失败时不显示进度 */ }
 })
 
-interface Node {
-  id: number
-  subjectId: number
-  code: string | null
-  name: string
-  level: number
-  questionCount: number
-  children: Node[]
-}
-
 // 并行取回全部章节树与历年真题列表，消除 SSR 串行等待
 const [{ data: tree }, { data: papers }] = await Promise.all([
-  useFetch<Node[]>('/api/chapters/tree'),
-  useFetch<any[]>('/api/papers'),
+  useFetch<ChapterTreeNode[]>('/api/chapters/tree'),
+  useFetch<PaperSummary[]>('/api/papers'),
 ])
 
 const totalQuestions = computed(() =>

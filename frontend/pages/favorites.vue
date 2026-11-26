@@ -3,11 +3,12 @@
 import { TYPE_LABEL } from '~/utils/constants'
 import { renderMathText } from '~/utils/math'
 import { resolveWrongTotalPages } from '~/utils/wrong'
+import type { FavoriteListResponse } from '~/types/quiz'
 
 definePageMeta({ middleware: 'auth' })
 const api = useApi()
 const { invalidateMarks } = useUserMarks()
-const data = ref<any>(null)
+const data = ref<FavoriteListResponse | null>(null)
 const error = ref('')
 const loading = ref(true)
 const page = ref(1)
@@ -21,7 +22,7 @@ async function load(targetPage = page.value) {
   loading.value = true
   error.value = ''
   try {
-    const res = await api.get<any>(`/api/favorites?page=${targetPage}&size=${size}`)
+    const res = await api.get<FavoriteListResponse>(`/api/favorites?page=${targetPage}&size=${size}`)
     if (seq !== loadSeq) return
     const totalCount = Number(res?.total ?? 0)
     const maxPage = resolveWrongTotalPages(totalCount, size)
@@ -31,9 +32,9 @@ async function load(targetPage = page.value) {
     }
     data.value = res
     page.value = res?.page ?? targetPage
-  } catch (e: any) {
+  } catch (e: unknown) {
     if (seq !== loadSeq) return
-    error.value = e.message ?? '加载失败'
+    error.value = e instanceof Error ? e.message : '加载失败'
   } finally {
     if (seq === loadSeq) {
       loading.value = false
@@ -59,7 +60,7 @@ onMounted(() => load(1))
   <section class="space-y-4">
     <h1 class="text-2xl font-bold text-fg-primary">收藏夹</h1>
 
-    <UiState :loading="loading" :error="error" :empty="!(data?.total > 0)"
+    <UiState :loading="loading" :error="error" :empty="!((data?.total ?? 0) > 0)"
              empty-text="还没有收藏。" @retry="load(page)">
       <p class="text-sm text-fg-secondary">共 {{ data?.total ?? 0 }} 题</p>
       <ul class="mt-3 divide-y divide-line-subtle rounded-xl border border-line-subtle bg-surface-card">

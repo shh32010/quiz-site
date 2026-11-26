@@ -1,14 +1,22 @@
 <script setup lang="ts">
 // 做题历史详情：某次练习的作答明细
 import { TYPE_LABEL, MODE_LABEL, fmtTime, fmtDur } from '~/utils/constants'
+import type {
+  PracticeHistoryAnswerRow,
+  PracticeHistoryDetailResponse,
+  PracticeHistorySession,
+} from '~/types/quiz'
 
-definePageMeta({ middleware: 'auth' })
+definePageMeta({
+  middleware: 'auth',
+  validate: route => /^[1-9]\d{0,14}$/.test(String(route.params.id)),
+})
 useHead({ title: '做题历史详情' })
 const api = useApi()
 const route = useRoute()
 const sessionId = computed(() => Number(route.params.id))
-const session = ref<any>(null)
-const rows = ref<Array<Record<string, any> & { images: string[] }>>([])
+const session = ref<PracticeHistorySession | null>(null)
+const rows = ref<Array<PracticeHistoryAnswerRow & { images: string[] }>>([])
 const total = ref(0)
 const page = ref(1)
 const size = 50
@@ -17,7 +25,7 @@ const error = ref('')
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / size)))
 
-function imgs(a: any): string[] {
+function imgs(a: PracticeHistoryAnswerRow): string[] {
   const raw = a?.imageUrls || a?.imageUrl || ''
   return String(raw).split(',').map(s => s.trim()).filter(Boolean)
 }
@@ -26,7 +34,7 @@ const lightboxOpen = ref(false)
 const lightboxImages = ref<string[]>([])
 const lightboxIndex = ref(0)
 
-function openLightbox(a: any, i: number) {
+function openLightbox(a: PracticeHistoryAnswerRow, i: number) {
   lightboxImages.value = imgs(a)
   lightboxIndex.value = i
   lightboxOpen.value = true
@@ -42,16 +50,16 @@ async function load(p = page.value) {
   loading.value = true
   error.value = ''
   try {
-    const r = await api.get<any>(`/api/practice/history/${sid}?page=${p}&size=${size}`)
+    const r = await api.get<PracticeHistoryDetailResponse>(`/api/practice/history/${sid}?page=${p}&size=${size}`)
     if (sessionId.value !== sid) return
     session.value = r.session
     // 预计算图片数组，避免模板里每行重复 split
-    rows.value = (r.rows ?? []).map((row: any) => ({ ...row, images: imgs(row) }))
+    rows.value = (r.rows ?? []).map(row => ({ ...row, images: imgs(row) }))
     total.value = r.total ?? 0
     page.value = r.page ?? p
-  } catch (e: any) {
+  } catch (e: unknown) {
     if (sessionId.value !== sid) return
-    error.value = e.message ?? '加载失败'
+    error.value = e instanceof Error ? e.message : '加载失败'
   } finally {
     if (sessionId.value === sid) loading.value = false
   }

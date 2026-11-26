@@ -1,0 +1,21 @@
+# 归档路径：/etc/systemd/system/quiz-backend.service（脱敏模板）
+# 敏感凭据统一从权限 600 的 EnvironmentFile 加载，严禁在单元文件中明文硬编码密码或密钥。
+
+[Unit]
+Description=Quiz Backend (Spring Boot)
+After=network.target postgresql.service redis-server.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/quiz-backend
+EnvironmentFile=/opt/quiz-site/.dbapp.env
+EnvironmentFile=/opt/quiz-site/.backend.env
+Environment=QUIZ_DB_USER=quiz_app
+Environment=QUIZ_DB_URL=jdbc:postgresql://127.0.0.1:5432/quiz
+ExecStart=/usr/bin/java -Xmx512m -jar /opt/quiz-backend/quiz-backend-0.1.0.jar
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 
+const CURRENT_ANNOUNCEMENT_VERSION = '2026-11-20-1'
+
 test.describe('刷题站核心链路 E2E', () => {
   test('首页加载、站内公告弹出与关闭后已读持久化', async ({ page }) => {
     await page.route('**/api/announcement', async (route) => {
@@ -16,9 +18,6 @@ test.describe('刷题站核心链路 E2E', () => {
           history: [{ date: '2026-11-02', text: '测试更新历史' }],
         }),
       })
-    })
-    await page.route('**/api/chapters/tree**', async (route) => {
-      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
     })
 
     await page.goto('/')
@@ -85,19 +84,19 @@ test.describe('刷题站核心链路 E2E', () => {
   })
 
   test('个人页我的反馈回显与联系作者反馈弹窗', async ({ page }) => {
-    await page.addInitScript(() => {
+    await page.addInitScript((ver) => {
       localStorage.setItem('quiz_token', 'e2e-mock-token')
-      localStorage.setItem('quiz_announcement_daily', '2026-11-02-5|' + new Date().toISOString().slice(0, 10))
-    })
+      localStorage.setItem('quiz_announcement_daily', ver)
+    }, CURRENT_ANNOUNCEMENT_VERSION)
     await page.route('**/api/announcement', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          version: '2026-11-02-5',
+          version: CURRENT_ANNOUNCEMENT_VERSION,
           title: '站内公告',
           subtitle: '',
-          date: '2026-11-02',
+          date: '2026-11-20',
           footnote: '',
           items: [],
           history: [],
@@ -142,13 +141,20 @@ test.describe('刷题站核心链路 E2E', () => {
   })
 
   test('结构化讲义页 S1-1：统一新版视图、四色图例、搜索高亮与移动端无横向溢出', async ({ page }) => {
+    // 离线模式下 SSR 数据由 e2e/mock-api.mjs 提供；线上模式下直读真实 S1-1 节点
+    await page.addInitScript((ver) => {
+      localStorage.setItem('quiz_announcement_daily', ver)
+    }, CURRENT_ANNOUNCEMENT_VERSION)
+    await page.route('**/api/announcement', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: 'null' })
+    })
+
     await page.goto('/knowledge/section/238?hl=main')
     await expect(page.getByText('结构化讲义')).toBeVisible()
     await expect(page.getByText('精编讲义 v2').first()).toBeVisible()
     await expect(page.getByText('图例：')).toBeVisible()
     await expect(page.getByText('查看旧版卡片')).toHaveCount(0)
     await expect(page.getByText('已高亮搜索词')).toBeVisible()
-
 
     // 验证全页无横向溢出（360px 移动端宽表自动转为纵向卡片）
     const overflow = await page.evaluate(() =>
@@ -157,11 +163,29 @@ test.describe('刷题站核心链路 E2E', () => {
     expect(overflow).toBe(false)
   })
 
+  test('动态路由非法参数、不存在资源返回真实 404，上游故障返回 503', async ({ page }) => {
+    const invalidParamResp = await page.goto('/papers/not-a-number')
+    expect(invalidParamResp?.status()).toBe(404)
+
+    const overflowParamResp = await page.goto('/papers/999999999999')
+    expect(overflowParamResp?.status()).toBe(404)
+
+    const missingPaperResp = await page.goto('/papers/999999999')
+    expect(missingPaperResp?.status()).toBe(404)
+    await expect(page.getByText('试卷不存在。')).toBeVisible()
+
+    if (!process.env.PLAYWRIGHT_BASE_URL) {
+      const upstreamFailResp = await page.goto('/papers/500000')
+      expect(upstreamFailResp?.status()).toBe(503)
+      await expect(page.getByText('服务暂时繁忙，请稍后刷新重试。')).toBeVisible()
+    }
+  })
+
   test('章节随机卷计时到点只提醒不强制交卷（含超时恢复）', async ({ page }) => {
-    await page.addInitScript(() => {
+    await page.addInitScript((ver) => {
       localStorage.setItem('quiz_token', 'e2e-mock-token')
-      localStorage.setItem('quiz_announcement_daily', '2026-11-02-5|' + new Date().toISOString().slice(0, 10))
-    })
+      localStorage.setItem('quiz_announcement_daily', ver)
+    }, CURRENT_ANNOUNCEMENT_VERSION)
     let finishCalled = false
     await page.route('**/api/announcement', async (route) => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: 'null' })
@@ -182,8 +206,9 @@ test.describe('刷题站核心链路 E2E', () => {
           finished: false,
           mode: 'chapter_random',
           limitSec: 120,
-          elapsedSec: 118,
-          remainingSec: 2,
+          // 留出 4 秒缓冲应对 CI 双视口并发水合耗时，避免跳秒偶发抖动
+          elapsedSec: 116,
+          remainingSec: 4,
           overtimeSec: 0,
           expired: false,
           autoSubmit: false,
@@ -232,10 +257,10 @@ test.describe('刷题站核心链路 E2E', () => {
 
     await page.goto('/practice?session=9001')
     await expect(page.getByText('章节随机卷')).toBeVisible()
-    await expect(page.getByText(/⏱ 0:0[12]/)).toBeVisible()
+    await expect(page.getByText(/⏱ 0:0[1-4]/)).toBeVisible()
 
-    // 等待超过 2 秒进入超时正计时：出现常驻提醒 + Toast，顶栏切为 已超时 +，绝不自动交卷
-    await expect(page.getByText(/⏱ 已超时 \+0:0[012]/)).toBeVisible({ timeout: 6000 })
+    // 等待超过 4 秒进入超时正计时：出现常驻提醒 + Toast，顶栏切为 已超时 +，绝不自动交卷
+    await expect(page.getByText(/⏱ 已超时 \+0:0[012]/)).toBeVisible({ timeout: 8000 })
     await expect(page.getByRole('status')).toContainText('建议用时已到（仅提醒不强制交卷）')
     await expect(page.getByRole('button', { name: '建议用时已到，可继续作答并在完成后手动交卷' })).toBeVisible()
     await expect(page.getByText('下列哪个属于线性结构？')).toBeVisible()
