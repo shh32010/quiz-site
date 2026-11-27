@@ -98,7 +98,7 @@ npm run test:e2e     # 离线双视口 Playwright 端到端测试
 
 ## 数据规模与文档导航
 
-题库总计 54,223 行（活跃 44,379 题，前台可练 44,152 题，金标基准题 200 题），考纲 232 个三级节点实现 100% 结构化精编讲义覆盖。
+题库总计 54,223 行（活跃 44,382 题，前台可练 44,294 题，金标基准题 200 题），27 套历年真题（2005–2025）100% 满卷满分覆盖，考纲 232 个三级节点实现 100% 结构化精编讲义覆盖。
 - 公开规范、SQL 基线与运维脚本索引见 [`docs/README.md`](docs/README.md)，讲义编写与着色标准见 [`docs/KNOWLEDGE_STANDARD.md`](docs/KNOWLEDGE_STANDARD.md)，环境变量模板见 [`.env.example`](.env.example)。
 - 本机日常运维手册见 `docs/project/STATUS.md`，待办与里程碑见 `docs/project/TODO.md`，考试大纲/真题与原始题库资料见 `docs/reference/`、`private/reference/`（均本机保留，Git 忽略）。
 
