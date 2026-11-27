@@ -46,8 +46,12 @@ if [ -z "$TOKEN" ]; then
 fi
 echo "  登录 token 长度: ${#TOKEN}"
 assert_status 401 "未登录 /api/wrong" "$B/api/wrong"
+assert_status 401 "未登录 /api/admin/stats" "$B/api/admin/stats"
+assert_status 401 "未登录 /api/admin/questions" "$B/api/admin/questions"
 assert_status 200 "已登录 /api/wrong" "$B/api/wrong" -H "Authorization: Bearer $TOKEN"
-assert_status 403 "普通用户 /api/admin/stats" "$B/api/admin/stats" -H "Authorization: Bearer $TOKEN"
+for admin_ep in /api/admin/stats /api/admin/questions /api/admin/users /api/admin/audit-logs /api/admin/patrol/high-wrong /api/admin/cache/status; do
+  assert_status 403 "非管理员 $admin_ep" "$B$admin_ep" -H "Authorization: Bearer $TOKEN"
+done
 
 echo "=== 四、完整刷题链路 ==="
 SID=$(curl -fsS -X POST "$B/api/practice/start" -H "Authorization: Bearer $TOKEN" \
