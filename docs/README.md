@@ -141,7 +141,7 @@ docs/
 - [`archive/20261111-announcement/`](archive/20261111-announcement/README.md)：公告卡片固定 4 条（2026-11-11）
 - [`archive/20261120-data-fixes/`](archive/20261120-data-fixes/README.md)：反馈 76–82、重复题 337865、124 道误标判断题与公式转义清洗（2026-11-20）
 - [`archive/20261127-salvage-and-kp/`](archive/20261127-salvage-and-kp/README.md)：考纲章节跳转统一、57 道软删题回源 PDF/配图精救（含 10 道历年真题）及死链与 184 张临时备份表清理（2026-11-27）
-- [`archive/20261127-paper-gaps/`](archive/20261127-paper-gaps/README.md)：历年真题 25 套卷 144 题缺口与分值溢出全量归正、6 张高清配图提取/重绘，达成 27/27 套真题 100% 满卷满分（2026-11-27）
+- [`archive/20261127-paper-gaps/`](archive/20261127-paper-gaps/README.md)：历年真题 25 套卷 144 题隔离缺口与分值溢出全量归正、6 张高清配图提取/重绘（2009–2025 年 23 套原卷满额覆盖，2005–2008 年 4 套收录残卷全量可练，库内 0 隔离缺口）（2026-11-27）
 
 ## 6. SQL 编写与执行规范
 
