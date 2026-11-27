@@ -56,7 +56,7 @@ public class QuestionService {
         }
         int offset = Math.max(0, (page - 1) * size);
         String like = "%" + escapeLike(kw) + "%";
-        String kpFilter = kpId == null ? "" : " and (chapter_id = ? or id in (select question_id from t_question_kp where kp_id = ?))";
+        String kpFilter = kpId == null ? "" : " and (chapter_id = ? or id in (select qk.question_id from t_question_kp qk join t_knowledge_point kp on kp.id = qk.kp_id where qk.kp_id = ? and not kp.deleted))";
         List<Object> args = new ArrayList<>();
         args.add(like);
         if (kpId != null) {
@@ -120,7 +120,7 @@ public class QuestionService {
             args.add(paperId);
         }
         if (kpId != null) {
-            where += " and (chapter_id = ? or id in (select question_id from t_question_kp where kp_id = ?))";
+            where += " and (chapter_id = ? or id in (select qk.question_id from t_question_kp qk join t_knowledge_point kp on kp.id = qk.kp_id where qk.kp_id = ? and not kp.deleted))";
             args.add(kpId);
             args.add(kpId);
         }
@@ -164,13 +164,23 @@ public class QuestionService {
                 "rows", rows, "typeCounts", typeCounts);
     }
 
-    /** 一道题关联的考纲三级讲义节点 */
+    /**
+     * 一道题关联的考纲章节/讲义入口：
+     * - L3 三级考点：sectionId=父级二级节，nodeId=自身三级节点（精准锚点）；
+     * - L2 二级节：sectionId=自身二级节，nodeId=null（进入该节讲义，避免把一级章当 sectionId 导致 404）；
+     * - L1 一级章：sectionId=null，nodeId=null，透传 courseCode 供前端跳转对应课程目录页。
+     */
     public List<Map<String, Object>> kps(int questionId) {
         return jdbc.queryForList("""
-                select c.id, c.id as "nodeId", c.parent_id as "sectionId",
+                select c.id,
+                       c.level,
+                       case when c.level = 3 then c.id end as "nodeId",
+                       case when c.level = 3 then c.parent_id when c.level = 2 then c.id end as "sectionId",
+                       q.cat_l1 as "courseCode",
                        coalesce(c.code || ' ', '') || c.name as "title",
-                       p.name as "section",
-                       c.code as "nodeCode", c.name as "nodeName"
+                       case when c.level = 3 then p.name when c.level = 2 then c.name end as "section",
+                       c.code as "nodeCode",
+                       c.name as "nodeName"
                   from t_question q
                   join t_chapter c on c.id = q.chapter_id and not c.deleted
                   left join t_chapter p on p.id = c.parent_id

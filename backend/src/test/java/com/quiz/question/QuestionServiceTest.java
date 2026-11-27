@@ -52,4 +52,21 @@ class QuestionServiceTest {
         assertThat(sql).doesNotContain("e.paper_id = 280");
         assertThat(sql).contains("case when v_question_public.has_image then");
     }
+
+    @Test
+    void kpsMapsSectionAndNodeByChapterLevelToPreventL2AndL1Jump404() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
+        when(jdbc.queryForList(sqlCaptor.capture(), eq(1001)))
+                .thenReturn(List.of(Map.of("id", 238, "sectionId", 238, "level", 2)));
+
+        QuestionService service = new QuestionService(jdbc);
+        List<Map<String, Object>> kps = service.kps(1001);
+
+        assertThat(kps).hasSize(1);
+        String sql = sqlCaptor.getValue();
+        assertThat(sql).contains("case when c.level = 3 then c.parent_id when c.level = 2 then c.id end as \"sectionId\"");
+        assertThat(sql).contains("case when c.level = 3 then c.id end as \"nodeId\"");
+        assertThat(sql).contains("q.cat_l1 as \"courseCode\"");
+    }
 }

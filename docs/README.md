@@ -140,6 +140,7 @@ docs/
 - [`archive/20261102-data-fixes/`](archive/20261102-data-fixes/README.md)：题库四大专项治理（2026-11-02）
 - [`archive/20261111-announcement/`](archive/20261111-announcement/README.md)：公告卡片固定 4 条（2026-11-11）
 - [`archive/20261120-data-fixes/`](archive/20261120-data-fixes/README.md)：反馈 76–82、重复题 337865、124 道误标判断题与公式转义清洗（2026-11-20）
+- [`archive/20261127-salvage-and-kp/`](archive/20261127-salvage-and-kp/README.md)：考纲章节跳转统一、57 道软删题回源 PDF/配图精救（含 10 道历年真题）及死链与 184 张临时备份表清理（2026-11-27）
 
 ## 6. SQL 编写与执行规范
 

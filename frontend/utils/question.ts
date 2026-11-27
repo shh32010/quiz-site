@@ -40,6 +40,49 @@ export function parseQuestionSearchQuery(query: Record<string, unknown>): Questi
   }
 }
 
+export interface KnowledgeJumpTarget {
+  id?: number | null
+  sectionId?: number | null
+  nodeId?: number | null
+  courseCode?: string | null
+  nodeCode?: string | null
+}
+
+function inferCourseRouteCode(raw?: string | null): string | null {
+  const s = (raw ?? '').trim().toUpperCase()
+  if (!s) return null
+  if (/^S[1-6]\b/.test(s) || /^S[1-6]-/.test(s) || /^S[1-6]$/.test(s)) {
+    return s.slice(0, 2)
+  }
+  if (s.startsWith('A')) return 'A'
+  if (s.startsWith('B')) return 'B'
+  return null
+}
+
+/**
+ * 统一解析题目/学情关联考纲节点的讲义跳转地址：
+ * - L3（同时有 sectionId + nodeId）→ /knowledge/section/{sectionId}#group-{nodeId}
+ * - L2（仅有 sectionId）→ /knowledge/section/{sectionId}
+ * - L1（仅有课程/章代码）→ /knowledge/course/{A|B|S1..S6}
+ * - 其余兜底 → /knowledge
+ */
+export function resolveKnowledgeHref(target?: KnowledgeJumpTarget | null): string {
+  if (!target) return '/knowledge'
+  const sid = Number(target.sectionId)
+  const nid = Number(target.nodeId)
+  if (Number.isFinite(sid) && sid > 0) {
+    if (Number.isFinite(nid) && nid > 0) {
+      return `/knowledge/section/${sid}#group-${nid}`
+    }
+    return `/knowledge/section/${sid}`
+  }
+  const course = inferCourseRouteCode(target.courseCode) ?? inferCourseRouteCode(target.nodeCode)
+  if (course) {
+    return `/knowledge/course/${course}`
+  }
+  return '/knowledge'
+}
+
 /** 构造题库搜索 API 地址；当未指定知识点且关键词少于 2 字时返回 null 不发请求 */
 export function buildQuestionSearchApiUrl(state: QuestionSearchState, size: number = 20): string | null {
   const kw = (state.q ?? '').trim()

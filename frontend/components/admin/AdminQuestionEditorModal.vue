@@ -2,6 +2,7 @@
 // 共用题目检视与受控在线快修弹窗（支持结构化选项编辑、实时 KaTeX 预览、智能清记录提示与审计回滚）
 import { TYPE_LABEL } from '~/utils/constants'
 import { renderMathText } from '~/utils/math'
+import { resolveKnowledgeHref } from '~/utils/question'
 import {
   parseEditableOptions,
   sameOptionContent,
@@ -54,6 +55,15 @@ const lightboxStart = ref(0)
 const q = computed<AdminQuestionCore | null>(() => detail.value?.question ?? null)
 const isGolden = computed(() => Boolean(q.value?.isGolden))
 const isChoice = computed(() => questionType.value === 1 || questionType.value === 2)
+const knowledgeHref = computed(() => {
+  if (!q.value?.chapterId) return ''
+  return resolveKnowledgeHref({
+    sectionId: q.value.sectionId,
+    nodeId: q.value.nodeId,
+    courseCode: q.value.courseCode,
+    nodeCode: q.value.chapterCode,
+  })
+})
 
 const images = computed<string[]>(() => {
   const raw = q.value?.imageUrls ?? ''
@@ -282,9 +292,13 @@ function fmtShortTime(v?: string | null) {
             {{ q.reviewStatus === 'ok' ? '正常可练 (ok)' : '隔离下架 (quarantined)' }}
           </UiBadge>
           <UiBadge v-if="q.isGolden" tone="amber">🔒 金标保护题（禁止在线修改）</UiBadge>
-          <span v-if="q.chapterName" class="text-fg-secondary">
-            章节：{{ q.chapterCode ? `${q.chapterCode} ` : '' }}{{ q.chapterName }}
+          <span v-if="q.chapterPath || q.chapterName" class="text-fg-secondary">
+            考纲归属：{{ q.chapterPath || `${q.chapterCode ? `${q.chapterCode} ` : ''}${q.chapterName}` }}
           </span>
+          <NuxtLink v-if="knowledgeHref" :to="knowledgeHref" target="_blank"
+                    class="rounded bg-brand-soft px-2 py-0.5 font-medium text-brand hover:underline">
+            查看对应讲义 ↗
+          </NuxtLink>
           <span class="text-fg-muted">
             · 累计作答 {{ detail.answerStats.attempts }} 次（错误率 {{ detail.answerStats.wrongPct }}%）
           </span>
@@ -467,10 +481,14 @@ function fmtShortTime(v?: string | null) {
         <div v-if="analysis" class="rounded-lg bg-surface-muted px-3 py-2 text-xs leading-6 text-fg-secondary">
           <b>解析：</b><span class="whitespace-pre-wrap" v-html="renderMathText(analysis)" />
         </div>
-        <div v-if="detail.kps.length" class="flex flex-wrap gap-1.5 pt-1 text-xs">
-          <span class="text-fg-muted">关联考点：</span>
-          <span v-for="kp in detail.kps" :key="kp.id" class="rounded bg-surface-muted px-2 py-0.5 text-fg-secondary">
-            {{ kp.title }}
+        <div v-if="q.chapterPath || q.chapterName || detail.kps.length" class="flex flex-wrap items-center gap-1.5 pt-1 text-xs">
+          <span class="text-fg-muted">考纲节点：</span>
+          <NuxtLink v-if="knowledgeHref" :to="knowledgeHref" target="_blank"
+                    class="rounded bg-brand-soft px-2 py-0.5 font-medium text-brand hover:underline">
+            {{ q.chapterPath || `${q.chapterCode ?? ''} ${q.chapterName ?? ''}`.trim() }} ↗
+          </NuxtLink>
+          <span v-for="kp in detail.kps" :key="kp.id" class="rounded bg-surface-muted px-2 py-0.5 text-fg-muted" title="细粒度历史标签">
+            #{{ kp.title }}
           </span>
         </div>
       </div>

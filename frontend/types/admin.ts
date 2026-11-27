@@ -177,9 +177,14 @@ export interface AdminQuestionCore {
   isGolden: boolean
   hasImage: boolean
   source?: string | null
+  courseCode?: string | null
   chapterId?: number | null
+  chapterLevel?: number | null
   chapterCode?: string | null
   chapterName?: string | null
+  chapterPath?: string | null
+  sectionId?: number | null
+  nodeId?: number | null
   imageUrls?: string | null
 }
 

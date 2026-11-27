@@ -3,6 +3,7 @@
 //          或 /practice?session=ID
 // 未登录 = 游客模式：可试做，判分不落库、不进错题本
 import { MODE_LABEL, TYPE_LABEL } from '~/utils/constants'
+import { resolveKnowledgeHref } from '~/utils/question'
 import { hasActiveOverlay } from '~/composables/useOverlayScrollLock'
 import {
   derivePracticeTimerState,
@@ -750,7 +751,7 @@ onUnmounted(() => {
           <div v-if="relatedKps.length" class="mt-3 flex flex-wrap items-center gap-1.5">
             <span class="text-xs text-fg-muted">相关知识点：</span>
             <NuxtLink v-for="k in relatedKps" :key="k.id"
-                      :to="k.sectionId && k.nodeId ? `/knowledge/section/${k.sectionId}#group-${k.nodeId}` : `/knowledge?kp=${k.id}`"
+                      :to="resolveKnowledgeHref(k)"
                       class="rounded bg-surface-muted px-1.5 py-0.5 text-xs text-fg-secondary hover:bg-brand-soft hover:text-brand"
                       :title="k.nodeName || k.title">{{ k.title }}</NuxtLink>
           </div>

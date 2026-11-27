@@ -175,9 +175,22 @@ public class AdminQuestionController {
                        q.is_golden as "isGolden",
                        q.has_image as "hasImage",
                        q.source,
+                       q.cat_l1 as "courseCode",
                        q.chapter_id as "chapterId",
+                       c.level as "chapterLevel",
                        c.code as "chapterCode",
                        c.name as "chapterName",
+                       case when c.level = 3 then c.parent_id when c.level = 2 then c.id end as "sectionId",
+                       case when c.level = 3 then c.id end as "nodeId",
+                       (with recursive anc as (
+                          select x.id, x.parent_id, x.code, x.name, 0 as depth
+                            from t_chapter x where x.id = q.chapter_id and not x.deleted
+                          union all
+                          select p.id, p.parent_id, p.code, p.name, a.depth + 1
+                            from t_chapter p join anc a on p.id = a.parent_id where not p.deleted
+                        )
+                        select string_agg(trim(coalesce(code, '') || ' ' || name), ' › ' order by depth desc)
+                          from anc) as "chapterPath",
                        case when q.has_image then (select string_agg(m[1], ',')
                           from t_text_content tc, regexp_matches(tc.content, '(/qimg/[A-Za-z0-9._-]+)', 'g') m
                          where tc.id = q.info_text_content_id) end as "imageUrls"
