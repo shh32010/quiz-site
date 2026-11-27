@@ -53,4 +53,22 @@ class ApiExceptionHandlerTest {
         Map<String, String> body = (Map<String, String>) resp.getBody();
         assertThat(body.get("message")).isEqualTo("未登录或登录已过期");
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void mapsSqlState42501ToForbiddenAndSanitizesRawTablePermissionDenied() {
+        ApiExceptionHandler handler = new ApiExceptionHandler();
+
+        // 1. 业务主动抛出的金标保护提示原样返回 403
+        SQLException goldEx = new SQLException("ERROR: 金标题目受保护，禁止后台在线修改", "42501");
+        ResponseEntity<?> r1 = handler.data(new UncategorizedSQLException("update", "select admin_update_question()", goldEx));
+        assertThat(r1.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(((Map<String, String>) r1.getBody()).get("message")).isEqualTo("金标题目受保护，禁止后台在线修改");
+
+        // 2. 底层 PostgreSQL 原生表级权限拒绝自动脱敏，不泄露内部表名
+        SQLException rawPermEx = new SQLException("ERROR: permission denied for table t_question", "42501");
+        ResponseEntity<?> r2 = handler.data(new UncategorizedSQLException("update", "update t_question", rawPermEx));
+        assertThat(r2.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(((Map<String, String>) r2.getBody()).get("message")).isEqualTo("无权执行此操作");
+    }
 }

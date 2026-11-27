@@ -2,7 +2,9 @@ package com.quiz.admin;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.lang.Nullable;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -10,15 +12,12 @@ import org.springframework.web.bind.annotation.*;
 
 import java.security.SecureRandom;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
 /**
- * 管理员处理忘记密码：查看申请、生成临时密码。
- * - 禁止重置其他管理员密码
- * - 事务内原子抢单（UPDATE ... WHERE status='open' RETURNING username），防止多管理员并发双重置
- * - 仅在业务目标账号非法时标记工单 rejected，数据库瞬断回滚保持 open 可重试
- * - 记录执行操作的管理员 ID 审计日志
+ * 管理员处理忘记密码：查看待处理/历史工单、生成临时密码、驳回无效工单并记录审计日志。
  */
 @RestController
 @RequestMapping("/api/admin/password-resets")
@@ -27,6 +26,8 @@ public class AdminPasswordResetController {
     private static final Logger log = LoggerFactory.getLogger(AdminPasswordResetController.class);
 
     public record ResetReq(String username) {}
+
+    public record RejectReq(String note) {}
 
     /** 标识业务层面目标账号不可重置（账号不存在、格式非法或系管理员），用于精准区分基础设施异常 */
     private static final class InvalidResetTargetException extends IllegalArgumentException {
@@ -41,21 +42,36 @@ public class AdminPasswordResetController {
     private final JdbcTemplate jdbc;
     private final PasswordEncoder encoder;
     private final TransactionTemplate tx;
+    private final AdminAuditService audit;
     private final SecureRandom random = new SecureRandom();
 
     public AdminPasswordResetController(JdbcTemplate jdbc, PasswordEncoder encoder, TransactionTemplate tx) {
+        this(jdbc, encoder, tx, null);
+    }
+
+    @Autowired
+    public AdminPasswordResetController(JdbcTemplate jdbc,
+                                        PasswordEncoder encoder,
+                                        TransactionTemplate tx,
+                                        @Nullable AdminAuditService audit) {
         this.jdbc = jdbc;
         this.encoder = encoder;
         this.tx = tx;
+        this.audit = audit;
     }
 
     @GetMapping
-    public Map<String, Object> list() {
+    public Map<String, Object> list(@RequestParam(defaultValue = "open") String status) {
+        String norm = status == null ? "open" : status.trim().toLowerCase(Locale.ROOT);
+        String where = "all".equals(norm) ? "" : " where status = 'open'";
         List<Map<String, Object>> rows = jdbc.queryForList("""
-                select id, username, contact, note, created_at as "createdAt"
+                select id, username, contact, note, status,
+                       admin_note as "adminNote",
+                       created_at as "createdAt",
+                       handled_at as "handledAt"
                   from password_reset_request
-                 where status = 'open'
-                 order by created_at desc
+                """ + where + """
+                 order by case when status = 'open' then 0 else 1 end, created_at desc
                  limit 200
                 """);
         return Map.of("rows", rows);
@@ -70,7 +86,7 @@ public class AdminPasswordResetController {
         }
         String temp = tempPassword();
         String hashedTemp = encoder.encode(temp);
-        return tx.execute(status -> {
+        Map<String, Object> res = tx.execute(status -> {
             jdbc.update("""
                     update password_reset_request
                        set status = 'handled', admin_note = '已按用户名直接重置并发放临时密码', handled_at = now()
@@ -78,6 +94,11 @@ public class AdminPasswordResetController {
                     """, username);
             return resetFor(adminId, username, temp, hashedTemp);
         });
+        if (audit != null && res != null) {
+            audit.record(adminId, "pwd.reset", "user", String.valueOf(res.get("username")),
+                    "按用户名重置「" + res.get("username") + "」密码并生成一次性临时密码", null, null);
+        }
+        return res;
     }
 
     /** 原子抢占并处理一条找回申请 */
@@ -86,7 +107,7 @@ public class AdminPasswordResetController {
         String temp = tempPassword();
         String hashedTemp = encoder.encode(temp);
         try {
-            return tx.execute(status -> {
+            Map<String, Object> res = tx.execute(status -> {
                 List<Map<String, Object>> claimed = jdbc.queryForList("""
                         update password_reset_request
                            set status = 'handled', admin_note = '已重置并发放临时密码', handled_at = now()
@@ -99,6 +120,11 @@ public class AdminPasswordResetController {
                 String username = String.valueOf(claimed.getFirst().get("username"));
                 return resetFor(adminId, username, temp, hashedTemp);
             });
+            if (audit != null && res != null) {
+                audit.record(adminId, "pwd.reset", "reset_request", String.valueOf(id),
+                        "处理找回密码工单 #" + id + "（用户：" + res.get("username") + "）", null, null);
+            }
+            return res;
         } catch (InvalidResetTargetException e) {
             jdbc.update("""
                     update password_reset_request
@@ -107,6 +133,35 @@ public class AdminPasswordResetController {
                     """, e.getMessage(), id);
             throw e;
         }
+    }
+
+    /** 驳回无效或恶意的找回密码工单 */
+    @PostMapping("/{id}/reject")
+    public Map<String, Object> reject(@AuthenticationPrincipal UUID adminId,
+                                      @PathVariable long id,
+                                      @RequestBody(required = false) RejectReq req) {
+        String note = (req == null || req.note() == null || req.note().isBlank())
+                ? "信息核验未通过，已驳回"
+                : req.note().trim();
+        if (note.length() > 300) {
+            throw new IllegalArgumentException("驳回原因不能超过 300 字");
+        }
+        List<Map<String, Object>> rows = jdbc.queryForList("""
+                update password_reset_request
+                   set status = 'rejected', admin_note = ?, handled_at = now()
+                 where id = ? and status = 'open'
+                returning username
+                """, note, id);
+        if (rows.isEmpty()) {
+            throw new IllegalArgumentException("申请不存在或已处理");
+        }
+        String username = String.valueOf(rows.getFirst().get("username"));
+        if (audit != null) {
+            audit.record(adminId, "pwd.reject", "reset_request", String.valueOf(id),
+                    "驳回找回密码工单 #" + id + "（账号：" + username + "）：" + note,
+                    null, Map.of("status", "rejected", "note", note));
+        }
+        return Map.of("ok", true, "id", id, "status", "rejected");
     }
 
     private Map<String, Object> resetFor(UUID adminId, String username, String temp, String hashedTemp) {
@@ -123,7 +178,6 @@ public class AdminPasswordResetController {
             throw new InvalidResetTargetException("不能通过后台接口重置管理员密码");
         }
         Object targetId = target.get("id");
-        // 递增令牌版本并作废全部未使用的自助重置令牌：所有已登录设备强制下线
         jdbc.update("update profiles set password_hash = ?, token_version = coalesce(token_version, 0) + 1 where id = ?",
                 hashedTemp, targetId);
         jdbc.update("update password_reset_token set used_at = now() where profile_id = ? and used_at is null",

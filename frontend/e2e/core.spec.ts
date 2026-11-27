@@ -271,4 +271,181 @@ test.describe('刷题站核心链路 E2E', () => {
     )
     expect(overflow).toBe(false)
   })
+
+  test('管理后台工作台：中文大盘、反馈展开原题与快修弹窗、用户免限管控及移动端无溢出', async ({ page }) => {
+    await page.addInitScript((ver) => {
+      localStorage.setItem('quiz_token', 'e2e-admin-token')
+      localStorage.setItem('quiz_announcement_daily', ver)
+    }, CURRENT_ANNOUNCEMENT_VERSION)
+
+    await page.route('**/api/announcement', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: 'null' })
+    })
+    await page.route('**/api/auth/me', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: '00000000-0000-0000-0000-000000000001', username: 'admin_e2e', role: 'admin' }),
+      })
+    })
+    await page.route('**/api/admin/stats', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          users: 128,
+          usersUnlimited: 5,
+          usersDisabled: 1,
+          usersActiveToday: 19,
+          sessions: 640,
+          answers: 18500,
+          answersToday: 420,
+          wrongPending: 95,
+          feedbackPending: 2,
+          resetPending: 1,
+          activeQuestions: 44323,
+          quarantinedQuestions: 2784,
+          aiCallsToday: 36,
+          aiCacheEntries: 1240,
+        }),
+      })
+    })
+    await page.route('**/api/admin/visits**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          days: 7,
+          summary: { pv: 1560, uv: 312, mobilePv: 680 },
+          daily: [{ date: '2026-11-26', day: '11-26', pv: 260, uv: 65 }],
+          learningDaily: [{ date: '2026-11-26', day: '11-26', registrations: 4, answers: 420, aiCalls: 36 }],
+          top: [{ path: '/practice', pv: 620, uv: 180 }],
+          referrers: [{ referrer: '直接访问', pv: 980, uv: 210 }],
+        }),
+      })
+    })
+    await page.route('**/api/admin/feedback**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          total: 1,
+          page: 1,
+          size: 30,
+          rows: [
+            {
+              id: 89,
+              questionId: 354502,
+              type: 'answer',
+              content: '解析第二段里的十进制结果写成了 15，应该是 16',
+              status: 'open',
+              createdAt: '2026-11-26T08:00:00Z',
+              username: 'stu_zhang',
+              stemPreview: '二进制 10000 对应的十进制整数是多少？',
+              questionType: 1,
+              reviewStatus: 'ok',
+              isGolden: false,
+              questionFeedbackCount: 2,
+              openSameQuestionCount: 2,
+            },
+          ],
+        }),
+      })
+    })
+    await page.route('**/api/admin/questions/354502', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          question: {
+            id: 354502,
+            subjectId: 4,
+            chapterId: 40,
+            chapterCode: 'A1',
+            chapterName: '计算机基础知识',
+            questionType: 1,
+            stem: '二进制 10000 对应的十进制整数是多少？',
+            optionJson: JSON.stringify({ A: '8', B: '15', C: '16', D: '32' }),
+            correct: 'C',
+            analysis: '按权展开计算：$2^4 = 16$。',
+            score: 2,
+            blankCount: null,
+            reviewStatus: 'ok',
+            qcGrade: 'ok',
+            isGolden: false,
+            imageUrls: null,
+          },
+          kps: [{ id: 11, title: '进位计数制转换' }],
+          aiCaches: [],
+          audits: [],
+          answerStats: { attempts: 50, wrongCount: 6, wrongPct: 12 },
+        }),
+      })
+    })
+    await page.route('**/api/admin/password-resets**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ rows: [] }),
+      })
+    })
+    await page.route('**/api/admin/users**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          total: 1,
+          page: 1,
+          size: 30,
+          rows: [
+            {
+              id: '00000000-0000-0000-0000-000000000002',
+              username: 'stu_zhang',
+              role: 'user',
+              disabled: false,
+              email: 'zhang@example.com',
+              emailVerified: true,
+              createdAt: '2026-11-01T08:00:00Z',
+              lastLoginAt: '2026-11-26T09:00:00Z',
+              lastIp: '127.0.0.1',
+              sessions: 12,
+              answers: 360,
+              todayAnswers: 45,
+              todayAiUsed: 3,
+            },
+          ],
+        }),
+      })
+    })
+
+    await page.goto('/admin')
+    await expect(page.getByRole('heading', { name: '管理后台工作台' })).toBeVisible()
+    await expect(page.getByText('待处理报错 2')).toBeVisible()
+    await expect(page.getByText('注册用户总数')).toBeVisible()
+    await expect(page.getByText('44,323')).toBeVisible()
+
+    // 切换至「反馈与巡检」，原地展开原题并唤起在线快修弹窗
+    await page.getByRole('tab', { name: /反馈与巡检/ }).click()
+    await expect(page.getByText('解析第二段里的十进制结果写成了 15，应该是 16')).toBeVisible()
+    await page.getByRole('button', { name: '展开原题' }).click()
+    await expect(page.getByText('当前标准答案：')).toBeVisible()
+
+    await page.getByRole('button', { name: '在线快修' }).click()
+    const editorDialog = page.getByRole('dialog')
+    await expect(editorDialog).toBeVisible()
+    await expect(editorDialog).toContainText('题目详情与快修 · #354502')
+    await expect(editorDialog).toContainText('无损润色模式')
+    await editorDialog.getByRole('button', { name: '取消' }).click()
+    await expect(editorDialog).toBeHidden()
+
+    // 切换至「用户与工单」，验证免限角色授权与管控入口渲染且移动端无横向溢出
+    await page.getByRole('tab', { name: /用户与工单/ }).click()
+    await expect(page.getByText('用户管理与角色授权（共 1 人）')).toBeVisible()
+    await expect(page.getByRole('button', { name: '设为免限' }).first()).toBeVisible()
+
+    const overflow = await page.evaluate(() =>
+      document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    )
+    expect(overflow).toBe(false)
+  })
 })

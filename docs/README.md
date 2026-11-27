@@ -60,6 +60,7 @@ docs/
 | [`sql/schema_soft_delete_and_ai_mode_20261124.sql`](sql/schema_soft_delete_and_ai_mode_20261124.sql) | 软删除跨层一致性加固（恢复重置 `wrong_count`、复盘/组卷过滤 `deleted_at`）及 AI `guide_v2` 约束扩充 |
 | [`sql/schema_p1_indexes_and_kb_20261125.sql`](sql/schema_p1_indexes_and_kb_20261125.sql) | `ai_quota_refund()` 失败退额函数、`kb_entry.search_text` 双触发器与 8 个核心覆盖/部分唯一索引 |
 | [`sql/schema_p2_gold_trigger_20261126.sql`](sql/schema_p2_gold_trigger_20261126.sql) | 金标触发器 `WHEN (OLD.is_golden IS TRUE)` 行级裁剪与 `info_text_content_id` 保护升级 |
+| [`sql/schema_admin_upgrade_20261126.sql`](sql/schema_admin_upgrade_20261126.sql) | 管理后台升级：`profiles.disabled`、`admin_audit_log` 只追加审计表与受控非金标题快修/回滚函数 |
 
 ---
 
@@ -138,4 +139,4 @@ docs/
 ## 6. SQL 编写与执行规范
 
 1. **命名约定**：结构/函数变更放 `docs/sql/schema_<主题>_<YYYYMMDD>.sql`；一次性数据修复执行后归档说明至 `docs/archive/`（原始 SQL 移入 `private/archive-data/`）。
-2. **执行纪律**：生产库 DML 必须包裹在事务中，修改前先创建备份表或导出 CSV；金标题目（`is_golden=true`）受触发器保护不得批量覆盖；修改题目/章节/知识点后必须执行 `redis-cli FLUSHDB`。
+2. **执行纪律**：生产库 DML 必须包裹在事务中，修改前先创建备份表或导出 CSV；金标题目（`is_golden=true`）受触发器保护不得批量覆盖；手工执行 SQL 修改章节/知识点/题目后，优先通过 `/admin`「题库与缓存 → 一键刷新全部只读缓存」定向清理 Spring Redis 缓存（避免直接 `FLUSHDB` 误清登录冷却与日配额计数）。

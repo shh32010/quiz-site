@@ -96,4 +96,24 @@ class JwtAuthFilterTest {
         assertThat(auth.getAuthorities()).extracting("authority")
                 .containsExactlyInAnyOrder("ROLE_USER", "ROLE_UNLIMITED");
     }
+
+    @Test
+    void rejectsDisabledAccountImmediatelyEvenWhenTokenVersionMatches() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UUID uid = UUID.randomUUID();
+        String token = jwt.issue(uid, "banned_user", "user", 1);
+
+        when(jdbc.queryForList(contains("from profiles where id = ?"), eq(uid)))
+                .thenReturn(List.of(Map.of("role", "user", "ver", 1, "disabled", true)));
+
+        HttpServletRequest req = mock(HttpServletRequest.class);
+        HttpServletResponse res = mock(HttpServletResponse.class);
+        FilterChain chain = mock(FilterChain.class);
+        when(req.getHeader("Authorization")).thenReturn("Bearer " + token);
+
+        new JwtAuthFilter(jwt, jdbc).doFilterInternal(req, res, chain);
+
+        assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
+        verify(chain).doFilter(req, res);
+    }
 }

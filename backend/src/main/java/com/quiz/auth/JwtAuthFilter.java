@@ -53,13 +53,17 @@ public class JwtAuthFilter extends OncePerRequestFilter {
     }
 
     /**
-     * 用数据库中的 role + token_version 校验；
-     * 角色变更立即生效，用户不存在或版本不一致都视为未登录。
+     * 用数据库中的 role + token_version + disabled 校验；
+     * 角色变更或账号停用立即生效，用户不存在、已停用或版本不一致均视为未登录。
      */
     private String currentRole(JwtService.TokenInfo info) {
         List<java.util.Map<String, Object>> rows = jdbc.queryForList(
-                "select role, coalesce(token_version, 0) as ver from profiles where id = ?", info.uid());
+                "select role, coalesce(token_version, 0) as ver, coalesce(disabled, false) as disabled from profiles where id = ?",
+                info.uid());
         if (rows.isEmpty()) {
+            return null;
+        }
+        if (Boolean.TRUE.equals(rows.get(0).get("disabled"))) {
             return null;
         }
         Object ver = rows.get(0).get("ver");

@@ -194,6 +194,11 @@ public class AuthController {
             }
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("message", "用户名/邮箱或密码错误"));
         }
+        // 在完成 BCrypt 比对后再检查停用状态，避免提前短路暴露账号存在性时序差异
+        if (Boolean.TRUE.equals(u.getDisabled())) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "该账号已被停用，如有疑问请联系管理员"));
+        }
         clearLoginFailure(ipIdLockKey);
         if (globalAcctKey != null) {
             clearLoginFailure(globalAcctKey);

@@ -90,7 +90,7 @@ public class PasswordResetController {
             return Map.of("ok", true);
         }
         User u = matches.stream()
-                .filter(x -> Boolean.TRUE.equals(x.getEmailVerified()))
+                .filter(x -> Boolean.TRUE.equals(x.getEmailVerified()) && !Boolean.TRUE.equals(x.getDisabled()))
                 .findFirst()
                 .orElse(null);
         if (u == null) {
@@ -151,11 +151,12 @@ public class PasswordResetController {
         if (PasswordPolicy.tooLong(req.password())) {
             return ResponseEntity.badRequest().body(Map.of("message", PasswordPolicy.tooLongMessage()));
         }
-        // 原子消费令牌：并发请求只有一个能成功
+        // 原子消费令牌：并发请求只有一个能成功，且已停用账号不允许重置换发令牌
         List<Map<String, Object>> rows = jdbc.queryForList("""
                 update password_reset_token
                    set used_at = now()
                  where token_hash = ? and used_at is null and expires_at > now()
+                   and exists (select 1 from profiles p where p.id = password_reset_token.profile_id and not coalesce(p.disabled, false))
                 returning profile_id
                 """, sha256(req.token().trim()));
         if (rows.isEmpty()) {

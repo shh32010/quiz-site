@@ -109,4 +109,22 @@ class AdminPasswordResetControllerTest {
                 .hasMessageContaining("用户不存在");
         verify(jdbc).update(contains("set status = 'rejected'"), eq("用户不存在"), eq(12L));
     }
+
+    @Test
+    void rejectMarksOpenTicketAsRejectedAndWritesAuditLog() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+        AdminAuditService audit = new AdminAuditService(jdbc, new com.fasterxml.jackson.databind.ObjectMapper());
+        UUID adminId = UUID.randomUUID();
+
+        when(jdbc.queryForList(contains("where id = ? and status = 'open'"), eq("联系方式无效"), eq(25L)))
+                .thenReturn(List.of(Map.of("username", "spammer")));
+
+        AdminPasswordResetController controller = new AdminPasswordResetController(jdbc, encoder, syncTx(), audit);
+        Map<String, Object> res = controller.reject(adminId, 25L, new AdminPasswordResetController.RejectReq("联系方式无效"));
+
+        assertThat(res.get("ok")).isEqualTo(true);
+        verify(jdbc).update(contains("insert into admin_audit_log"),
+                eq(adminId), eq("pwd.reject"), eq("reset_request"), eq("25"), anyString(), any(), any());
+    }
 }

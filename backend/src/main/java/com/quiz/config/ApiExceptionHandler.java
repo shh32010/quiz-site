@@ -55,6 +55,15 @@ public class ApiExceptionHandler {
             if ("28000".equals(state)) {
                 return body(HttpStatus.UNAUTHORIZED, "未登录或登录已过期");
             }
+            if ("42501".equals(state)) {
+                String bizMsg = extractPgMessage(sqlEx);
+                log.warn("数据库权限或保护规则拦截: {}", bizMsg);
+                if (bizMsg == null || bizMsg.isBlank() || bizMsg.length() > 80
+                        || bizMsg.toLowerCase(java.util.Locale.ROOT).contains("permission denied")) {
+                    bizMsg = "无权执行此操作";
+                }
+                return body(HttpStatus.FORBIDDEN, bizMsg);
+            }
             if ("P0001".equals(state)) {
                 String bizMsg = extractPgMessage(sqlEx);
                 log.warn("数据库业务校验拒绝: {}", bizMsg);

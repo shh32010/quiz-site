@@ -146,6 +146,21 @@ class SecurityContractTest {
             return Map.of("ok", true);
         }
 
+        @PutMapping("/api/admin/questions/{id}")
+        Map<String, Object> adminUpdateQuestion(@PathVariable int id) {
+            return Map.of("ok", true, "questionId", id);
+        }
+
+        @GetMapping("/api/admin/users")
+        Map<String, Object> adminUsers() {
+            return Map.of("rows", List.of());
+        }
+
+        @GetMapping("/api/admin/audit-logs")
+        Map<String, Object> adminAuditLogs() {
+            return Map.of("rows", List.of());
+        }
+
         @GetMapping("/api/unmapped-internal")
         Map<String, Object> unmappedInternal() {
             return Map.of("secret", true);
@@ -153,9 +168,13 @@ class SecurityContractTest {
     }
 
     private String issueLiveToken(String role, int dbTokenVersion, int jwtVersion) {
+        return issueTokenWithStatus(role, dbTokenVersion, jwtVersion, false);
+    }
+
+    private String issueTokenWithStatus(String role, int dbTokenVersion, int jwtVersion, boolean disabled) {
         UUID uid = UUID.randomUUID();
         when(jdbcTemplate.queryForList(contains("from profiles where id = ?"), eq(uid)))
-                .thenReturn(List.of(Map.of("role", role, "ver", dbTokenVersion)));
+                .thenReturn(List.of(Map.of("role", role, "ver", dbTokenVersion, "disabled", disabled)));
         return jwtService.issue(uid, "u_" + role, role, jwtVersion);
     }
 
@@ -244,12 +263,24 @@ class SecurityContractTest {
                 .andExpect(status().isOk());
         mvc.perform(get("/api/admin/stats").header("Authorization", "Bearer " + unlimitedToken))
                 .andExpect(status().isForbidden());
+        mvc.perform(put("/api/admin/questions/1").header("Authorization", "Bearer " + unlimitedToken))
+                .andExpect(status().isForbidden());
+        mvc.perform(get("/api/admin/users").header("Authorization", "Bearer " + userToken))
+                .andExpect(status().isForbidden());
+        mvc.perform(get("/api/admin/audit-logs").header("Authorization", "Bearer " + userToken))
+                .andExpect(status().isForbidden());
 
-        // 管理员允许访问 /api/admin/** 与 /actuator/info
+        // 管理员允许访问 /api/admin/** 新旧全部模块与 /actuator/info
         mvc.perform(get("/api/admin/stats").header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.ok").value(true));
         mvc.perform(put("/api/admin/announcement").header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk());
+        mvc.perform(put("/api/admin/questions/1").header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/admin/users").header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/admin/audit-logs").header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isOk());
         mvc.perform(get("/actuator/info").header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isOk())
@@ -258,6 +289,20 @@ class SecurityContractTest {
         // 未声明进白名单的任意端点触发 anyRequest().denyAll()，即便管理员也必须返回 403
         mvc.perform(get("/api/unmapped-internal").header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void disabledUserAndAdminTokensAreImmediatelyRejectedAs401() throws Exception {
+        String disabledUserToken = issueTokenWithStatus("user", 0, 0, true);
+        String disabledAdminToken = issueTokenWithStatus("admin", 0, 0, true);
+
+        mvc.perform(get("/api/practice/history").header("Authorization", "Bearer " + disabledUserToken))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.message").value("未登录或登录已过期"));
+
+        mvc.perform(get("/api/admin/stats").header("Authorization", "Bearer " + disabledAdminToken))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.message").value("未登录或登录已过期"));
     }
 
     @Test

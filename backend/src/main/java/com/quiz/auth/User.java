@@ -49,6 +49,9 @@ public class User {
     @Column(name = "token_version")
     private Integer tokenVersion = 0;
 
+    /** 账号是否已被管理员停用 */
+    private Boolean disabled = false;
+
     @Column(name = "created_at")
     private OffsetDateTime createdAt;
 }

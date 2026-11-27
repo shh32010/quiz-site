@@ -274,4 +274,38 @@ class AuthControllerTest {
         assertThat(u.getPendingEmail()).isNull();
         verify(verification).invalidate(uid);
     }
+
+    @Test
+    void loginRejectsDisabledUserWith403OnlyAfterMatchingBcrypt() {
+        UserRepository users = mock(UserRepository.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+        JwtService jwt = new JwtService("0123456789abcdef0123456789abcdef", 3600);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        EmailVerificationService verification = mock(EmailVerificationService.class);
+        HttpServletRequest req = mock(HttpServletRequest.class);
+        when(req.getRemoteAddr()).thenReturn("10.0.0.9");
+        when(encoder.encode(anyString())).thenReturn("dummy");
+
+        User banned = new User();
+        banned.setId(UUID.randomUUID());
+        banned.setUsername("banned_stu");
+        banned.setPasswordHash("banned-hash");
+        banned.setRole("user");
+        banned.setDisabled(true);
+
+        when(users.findByUsernameIgnoreCase("banned_stu")).thenReturn(Optional.of(banned));
+        when(encoder.matches("wrongPw", "banned-hash")).thenReturn(false);
+        when(encoder.matches("correctPw", "banned-hash")).thenReturn(true);
+
+        AuthController controller = new AuthController(users, encoder, jwt, jdbc, verification, null);
+
+        // 密码错误时仍统一返回 401，不暴露该账号已被封禁
+        assertThat(controller.login(new AuthController.LoginReq("banned_stu", "wrongPw"), req).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+
+        // 密码正确时在 BCrypt 校验后返回 403 明确提示停用且不签发 Token
+        ResponseEntity<?> forbidden = controller.login(new AuthController.LoginReq("banned_stu", "correctPw"), req);
+        assertThat(forbidden.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(String.valueOf(forbidden.getBody())).contains("停用");
+    }
 }

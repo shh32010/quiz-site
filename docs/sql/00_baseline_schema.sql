@@ -1,6 +1,6 @@
 -- ============================================================================
 -- quiz-site 生产数据库纯净结构基线（Baseline Schema）
--- 导出基线日期：2026-11-26（PostgreSQL 17，P1/P2 全量索引、检索与金标触发器迁移后，不含业务数据与临时备份表）
+-- 导出基线日期：2026-11-27（PostgreSQL 17，管理后台受控快修/审计表与 P1/P2 全量迁移后，不含业务数据与临时备份表）
 -- 用途：新环境空库初始化、灾备恢复对照及本地/CI 测试环境建库参考
 -- ============================================================================
 
@@ -11,12 +11,12 @@ CREATE SCHEMA IF NOT EXISTS auth;
 
 CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid
     LANGUAGE sql STABLE
-    AS 
+    AS $$
   select coalesce(
     nullif(current_setting('request.jwt.claim.sub', true), ''),
     (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')
   )::uuid
-;
+$$;
 
 --
 -- PostgreSQL database dump
@@ -42,7 +42,7 @@ SET row_security = off;
 -- Name: public; Type: SCHEMA; Schema: -; Owner: -
 --
 
-CREATE SCHEMA IF NOT EXISTS public;
+CREATE SCHEMA public;
 
 
 --
@@ -50,6 +50,295 @@ CREATE SCHEMA IF NOT EXISTS public;
 --
 
 COMMENT ON SCHEMA public IS 'standard public schema';
+
+
+--
+-- Name: _admin_apply_question_change(uuid, integer, text, text, text, text, smallint, smallint, smallint, text, text, boolean, text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public._admin_apply_question_change(p_admin_id uuid, p_question_id integer, p_stem text, p_option_json text, p_correct text, p_analysis text, p_question_type smallint, p_blank_count smallint, p_score smallint, p_review_status text, p_qc_grade text, p_force_reset boolean, p_reason text, p_action text) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+DECLARE
+    v_old public.t_question%ROWTYPE;
+    v_stem text := btrim(coalesce(p_stem, ''));
+    v_opt text := nullif(btrim(coalesce(p_option_json, '')), '');
+    v_correct text := btrim(coalesce(p_correct, ''));
+    v_analysis text := nullif(btrim(coalesce(p_analysis, '')), '');
+    v_status text := btrim(coalesce(p_review_status, 'ok'));
+    v_qc text := nullif(btrim(coalesce(p_qc_grade, '')), '');
+    v_reason text := btrim(coalesce(p_reason, ''));
+    v_parsed_opt jsonb;
+    v_judge_changed boolean;
+    v_old_opt jsonb;
+    v_opt_changed boolean;
+    v_sessions bigint[] := '{}';
+    v_ans_cleared integer := 0;
+    v_wrong_cleared integer := 0;
+    v_sess_recalc integer := 0;
+    v_ai_cleared integer := 0;
+    v_audit_id bigint;
+    v_before jsonb;
+    v_after jsonb;
+    v_summary text;
+BEGIN
+    -- 二次强校验管理员身份与未封禁状态
+    IF p_admin_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM public.profiles
+         WHERE id = p_admin_id AND role = 'admin' AND NOT disabled
+    ) THEN
+        RAISE EXCEPTION '无有效管理员权限' USING ERRCODE = '42501';
+    END IF;
+
+    IF v_stem = '' THEN
+        RAISE EXCEPTION '题干不能为空' USING ERRCODE = 'P0001';
+    END IF;
+    IF v_correct = '' THEN
+        RAISE EXCEPTION '标准答案不能为空' USING ERRCODE = 'P0001';
+    END IF;
+    IF p_question_type IS NULL OR p_question_type < 1 OR p_question_type > 5 THEN
+        RAISE EXCEPTION '题型编号必须在 1~5 之间' USING ERRCODE = 'P0001';
+    END IF;
+    IF p_score IS NULL OR p_score < 1 OR p_score > 50 THEN
+        RAISE EXCEPTION '分值必须在 1~50 之间' USING ERRCODE = 'P0001';
+    END IF;
+    IF p_blank_count IS NOT NULL AND (p_blank_count < 0 OR p_blank_count > 20) THEN
+        RAISE EXCEPTION '填空数量必须在 0~20 之间' USING ERRCODE = 'P0001';
+    END IF;
+    IF v_status NOT IN ('ok', 'quarantined') THEN
+        RAISE EXCEPTION '审核状态仅支持 ok 或 quarantined' USING ERRCODE = 'P0001';
+    END IF;
+    IF v_qc IS NOT NULL AND length(v_qc) > 32 THEN
+        RAISE EXCEPTION '质检标记过长' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF v_opt IS NOT NULL THEN
+        BEGIN
+            v_parsed_opt := v_opt::jsonb;
+        EXCEPTION WHEN OTHERS THEN
+            RAISE EXCEPTION '选项 JSON 格式不合法' USING ERRCODE = 'P0001';
+        END;
+        IF p_question_type IN (1, 2) AND jsonb_typeof(v_parsed_opt) <> 'object' THEN
+            RAISE EXCEPTION '单选/多选题选项必须为 JSON 对象' USING ERRCODE = 'P0001';
+        END IF;
+    ELSIF p_question_type IN (1, 2) THEN
+        RAISE EXCEPTION '单选/多选题必须提供选项' USING ERRCODE = 'P0001';
+    END IF;
+
+    SELECT * INTO v_old
+      FROM public.t_question
+     WHERE id = p_question_id AND NOT deleted
+     FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION '题目不存在或已删除' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF v_old.is_golden THEN
+        RAISE EXCEPTION '金标题目受保护，禁止后台在线修改' USING ERRCODE = '42501';
+    END IF;
+
+    v_before := jsonb_build_object(
+        'stem', v_old.stem,
+        'optionJson', v_old.option_json,
+        'correct', v_old.correct,
+        'analysis', v_old.analysis,
+        'questionType', v_old.question_type,
+        'blankCount', v_old.blank_count,
+        'score', v_old.score,
+        'reviewStatus', v_old.review_status,
+        'qcGrade', v_old.qc_grade
+    );
+
+    -- 选项按 jsonb 语义比较（忽略键序与空白差异）；旧值不是合法 JSON 时退回文本比较
+    BEGIN
+        v_old_opt := nullif(btrim(coalesce(v_old.option_json, '')), '')::jsonb;
+        v_opt_changed := v_old_opt IS DISTINCT FROM v_parsed_opt;
+    EXCEPTION WHEN OTHERS THEN
+        v_opt_changed := nullif(btrim(coalesce(v_old.option_json, '')), '') IS DISTINCT FROM v_opt;
+    END;
+
+    -- 智能识别判分实质变更（答案、选项、题型、空数、分值或转入隔离池）
+    v_judge_changed := (btrim(coalesce(v_old.correct, '')) IS DISTINCT FROM v_correct)
+                    OR v_opt_changed
+                    OR (v_old.question_type IS DISTINCT FROM p_question_type)
+                    OR (coalesce(v_old.blank_count, 0) IS DISTINCT FROM coalesce(p_blank_count, 0))
+                    OR (v_old.score IS DISTINCT FROM p_score)
+                    OR (v_old.review_status <> 'quarantined' AND v_status = 'quarantined')
+                    OR coalesce(p_force_reset, false);
+
+    UPDATE public.t_question
+       SET stem = v_stem,
+           option_json = v_opt,
+           correct = v_correct,
+           analysis = v_analysis,
+           question_type = p_question_type,
+           blank_count = p_blank_count,
+           score = p_score,
+           review_status = v_status,
+           qc_grade = v_qc
+     WHERE id = p_question_id;
+
+    IF v_judge_changed THEN
+        SELECT coalesce(array_agg(DISTINCT session_id), '{}')
+          INTO v_sessions
+          FROM public.practice_answer
+         WHERE question_id = p_question_id;
+
+        DELETE FROM public.practice_answer WHERE question_id = p_question_id;
+        GET DIAGNOSTICS v_ans_cleared = ROW_COUNT;
+
+        DELETE FROM public.wrong_question WHERE question_id = p_question_id;
+        GET DIAGNOSTICS v_wrong_cleared = ROW_COUNT;
+
+        IF cardinality(v_sessions) > 0 THEN
+            UPDATE public.practice_session s
+               SET score = sub.sc,
+                   correct_count = sub.cc,
+                   question_count = sub.cnt,
+                   -- 与 PracticeService.finish 口径一致：总分按会话全部题目（含未答）计算，缺失时保留原值
+                   total_score = coalesce(
+                       (SELECT sum(q2.score)::integer
+                          FROM public.session_question sq
+                          JOIN public.t_question q2 ON q2.id = sq.question_id
+                         WHERE sq.session_id = s.id),
+                       s.total_score)
+              FROM (
+                   SELECT sid,
+                          count(a.id)::integer AS cnt,
+                          coalesce(sum(a.score_got), 0)::integer AS sc,
+                          count(a.id) FILTER (WHERE a.is_correct)::integer AS cc,
+                          coalesce(sum(q.score), 0)::integer AS tot
+                     FROM unnest(v_sessions) AS sid
+                     LEFT JOIN public.practice_answer a ON a.session_id = sid AND a.deleted_at IS NULL
+                     LEFT JOIN public.t_question q ON q.id = a.question_id
+                    GROUP BY sid
+              ) sub
+             WHERE s.id = sub.sid
+               AND s.finished_at IS NOT NULL
+               AND s.deleted_at IS NULL;
+            GET DIAGNOSTICS v_sess_recalc = ROW_COUNT;
+        END IF;
+    END IF;
+
+    -- 无论是否改动标准答案，始终淘汰该题持久化的 AI 解析缓存，避免旧讲解误导
+    DELETE FROM public.ai_explain_cache WHERE question_id = p_question_id;
+    GET DIAGNOSTICS v_ai_cleared = ROW_COUNT;
+
+    v_after := jsonb_build_object(
+        'stem', v_stem,
+        'optionJson', v_opt,
+        'correct', v_correct,
+        'analysis', v_analysis,
+        'questionType', p_question_type,
+        'blankCount', p_blank_count,
+        'score', p_score,
+        'reviewStatus', v_status,
+        'qcGrade', v_qc,
+        'judgeChanged', v_judge_changed,
+        'answersCleared', v_ans_cleared,
+        'wrongCleared', v_wrong_cleared,
+        'sessionsRecalculated', v_sess_recalc,
+        'aiCacheCleared', v_ai_cleared
+    );
+
+    v_summary := CASE
+        WHEN p_action = 'question.rollback' THEN
+            format('回滚题目 #%s%s', p_question_id, CASE WHEN v_reason <> '' THEN '：' || v_reason ELSE '' END)
+        ELSE
+            format('在线快修题目 #%s（状态=%s%s）%s',
+                   p_question_id,
+                   v_status,
+                   CASE WHEN v_judge_changed THEN '，已重算作答' ELSE '，仅文本润色' END,
+                   CASE WHEN v_reason <> '' THEN '：' || v_reason ELSE '' END)
+    END;
+
+    INSERT INTO public.admin_audit_log (
+        admin_id, action, target_type, target_id, summary, before_json, after_json
+    ) VALUES (
+        p_admin_id, p_action, 'question', p_question_id::text, v_summary, v_before, v_after
+    ) RETURNING id INTO v_audit_id;
+
+    RETURN jsonb_build_object(
+        'ok', true,
+        'auditId', v_audit_id,
+        'questionId', p_question_id,
+        'judgeChanged', v_judge_changed,
+        'answersCleared', v_ans_cleared,
+        'wrongCleared', v_wrong_cleared,
+        'sessionsRecalculated', v_sess_recalc,
+        'aiCacheCleared', v_ai_cleared
+    );
+END;
+$$;
+
+
+--
+-- Name: admin_rollback_question(uuid, bigint, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.admin_rollback_question(p_admin_id uuid, p_audit_id bigint, p_reason text DEFAULT ''::text) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+DECLARE
+    v_target_id text;
+    v_snap jsonb;
+    v_note text;
+BEGIN
+    SELECT target_id, before_json
+      INTO v_target_id, v_snap
+      FROM public.admin_audit_log
+     WHERE id = p_audit_id
+       AND target_type = 'question'
+       AND before_json IS NOT NULL;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION '未找到可回滚的题目审计快照' USING ERRCODE = 'P0001';
+    END IF;
+
+    v_note := format('恢复至审计 #%s 修改前版本%s',
+                     p_audit_id,
+                     CASE WHEN btrim(coalesce(p_reason, '')) <> '' THEN '（' || btrim(p_reason) || '）' ELSE '' END);
+
+    RETURN public._admin_apply_question_change(
+        p_admin_id,
+        v_target_id::integer,
+        v_snap ->> 'stem',
+        v_snap ->> 'optionJson',
+        v_snap ->> 'correct',
+        v_snap ->> 'analysis',
+        (v_snap ->> 'questionType')::smallint,
+        CASE WHEN v_snap -> 'blankCount' IS NULL OR jsonb_typeof(v_snap -> 'blankCount') = 'null'
+             THEN NULL ELSE (v_snap ->> 'blankCount')::smallint END,
+        (v_snap ->> 'score')::smallint,
+        coalesce(v_snap ->> 'reviewStatus', 'ok'),
+        v_snap ->> 'qcGrade',
+        false,
+        v_note,
+        'question.rollback'
+    );
+END;
+$$;
+
+
+--
+-- Name: admin_update_question(uuid, integer, text, text, text, text, smallint, smallint, smallint, text, text, boolean, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.admin_update_question(p_admin_id uuid, p_question_id integer, p_stem text, p_option_json text, p_correct text, p_analysis text, p_question_type smallint, p_blank_count smallint, p_score smallint, p_review_status text, p_qc_grade text, p_force_reset boolean DEFAULT false, p_reason text DEFAULT ''::text) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+BEGIN
+    RETURN public._admin_apply_question_change(
+        p_admin_id, p_question_id, p_stem, p_option_json, p_correct, p_analysis,
+        p_question_type, p_blank_count, p_score, p_review_status, p_qc_grade,
+        p_force_reset, p_reason, 'question.update'
+    );
+END;
+$$;
 
 
 --
@@ -679,6 +968,42 @@ SET default_tablespace = '';
 SET default_table_access_method = heap;
 
 --
+-- Name: admin_audit_log; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.admin_audit_log (
+    id bigint NOT NULL,
+    admin_id uuid NOT NULL,
+    action character varying(48) NOT NULL,
+    target_type character varying(32) NOT NULL,
+    target_id character varying(64) NOT NULL,
+    summary text NOT NULL,
+    before_json jsonb,
+    after_json jsonb,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: admin_audit_log_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.admin_audit_log_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: admin_audit_log_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.admin_audit_log_id_seq OWNED BY public.admin_audit_log.id;
+
+
+--
 -- Name: ai_explain_cache; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1068,6 +1393,7 @@ CREATE TABLE public.profiles (
     last_login_at timestamp with time zone,
     email_verified boolean DEFAULT false NOT NULL,
     pending_email character varying(128),
+    disabled boolean DEFAULT false NOT NULL,
     CONSTRAINT profiles_role_check CHECK (((role)::text = ANY ((ARRAY['user'::character varying, 'admin'::character varying, 'unlimited'::character varying])::text[])))
 );
 
@@ -1487,6 +1813,13 @@ ALTER TABLE public.wrong_question ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTI
 
 
 --
+-- Name: admin_audit_log id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_audit_log ALTER COLUMN id SET DEFAULT nextval('public.admin_audit_log_id_seq'::regclass);
+
+
+--
 -- Name: kb_asset id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -1498,6 +1831,14 @@ ALTER TABLE ONLY public.kb_asset ALTER COLUMN id SET DEFAULT nextval('public.kb_
 --
 
 ALTER TABLE ONLY public.kb_revision ALTER COLUMN id SET DEFAULT nextval('public.kb_revision_id_seq'::regclass);
+
+
+--
+-- Name: admin_audit_log admin_audit_log_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_audit_log
+    ADD CONSTRAINT admin_audit_log_pkey PRIMARY KEY (id);
 
 
 --
@@ -1754,6 +2095,20 @@ ALTER TABLE ONLY public.wrong_question
 
 ALTER TABLE ONLY public.wrong_question
     ADD CONSTRAINT wrong_question_user_id_question_id_key UNIQUE (user_id, question_id);
+
+
+--
+-- Name: idx_admin_audit_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_admin_audit_created ON public.admin_audit_log USING btree (created_at DESC, id DESC);
+
+
+--
+-- Name: idx_admin_audit_target; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_admin_audit_target ON public.admin_audit_log USING btree (target_type, target_id, created_at DESC);
 
 
 --
@@ -2107,6 +2462,14 @@ CREATE TRIGGER trg_wrong_question_revive BEFORE UPDATE ON public.wrong_question 
 
 
 --
+-- Name: admin_audit_log admin_audit_log_admin_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_audit_log
+    ADD CONSTRAINT admin_audit_log_admin_id_fkey FOREIGN KEY (admin_id) REFERENCES public.profiles(id);
+
+
+--
 -- Name: email_verification_token email_verification_token_profile_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -2177,6 +2540,12 @@ ALTER TABLE ONLY public.user_knowledge_progress
 ALTER TABLE ONLY public.user_knowledge_progress
     ADD CONSTRAINT user_knowledge_progress_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.profiles(id) ON DELETE CASCADE;
 
+
+--
+-- Name: admin_audit_log; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.admin_audit_log ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: ai_explain_cache; Type: ROW SECURITY; Schema: public; Owner: -
@@ -2469,13 +2838,19 @@ ALTER TABLE public.wrong_question ENABLE ROW LEVEL SECURITY;
 -- PostgreSQL database dump complete
 --
 
-
-
--- 最小权限补充：ai_quota_refund 仅允许应用角色调用
+-- 最小权限补充：ai_quota_refund 与后台受控快修/审计对象仅允许应用角色最小权限调用
 DO $$
 BEGIN
   REVOKE ALL ON FUNCTION public.ai_quota_refund() FROM PUBLIC;
+  REVOKE ALL ON TABLE public.admin_audit_log FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public._admin_apply_question_change(uuid, integer, text, text, text, text, smallint, smallint, smallint, text, text, boolean, text, text) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.admin_update_question(uuid, integer, text, text, text, text, smallint, smallint, smallint, text, text, boolean, text) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.admin_rollback_question(uuid, bigint, text) FROM PUBLIC;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quiz_app') THEN
     GRANT EXECUTE ON FUNCTION public.ai_quota_refund() TO quiz_app;
+    GRANT SELECT, INSERT ON TABLE public.admin_audit_log TO quiz_app;
+    GRANT USAGE, SELECT ON SEQUENCE public.admin_audit_log_id_seq TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.admin_update_question(uuid, integer, text, text, text, text, smallint, smallint, smallint, text, text, boolean, text) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.admin_rollback_question(uuid, bigint, text) TO quiz_app;
   END IF;
 END $$;

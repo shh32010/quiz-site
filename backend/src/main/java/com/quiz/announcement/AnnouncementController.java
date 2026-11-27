@@ -3,12 +3,16 @@ package com.quiz.announcement;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.quiz.admin.AdminAuditService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.lang.Nullable;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -17,6 +21,7 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * 站内公告公开读取与管理端热更新接口。
@@ -33,16 +38,28 @@ public class AnnouncementController {
 
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
+    private final AdminAuditService audit;
     private volatile CachedEntry cache;
 
     public AnnouncementController(JdbcTemplate jdbc, ObjectMapper mapper) {
+        this(jdbc, mapper, null);
+    }
+
+    @Autowired
+    public AnnouncementController(JdbcTemplate jdbc, ObjectMapper mapper, @Nullable AdminAuditService audit) {
         this.jdbc = jdbc;
         this.mapper = mapper;
+        this.audit = audit;
+    }
+
+    /** 清空进程内公告快照缓存（供后台缓存刷新与单元测试调用） */
+    public void clearMemoryCache() {
+        this.cache = null;
     }
 
     /** 仅测试用：强制内存缓存过期 */
     void expireCacheForTest() {
-        this.cache = null;
+        clearMemoryCache();
     }
 
     /** 公开获取当前站内公告 */
@@ -88,9 +105,15 @@ public class AnnouncementController {
             List<Map<String, Object>> history
     ) {}
 
+    /** 兼容单测直接无身份调用 */
+    public Map<String, Object> updateAnnouncement(AnnouncementUpdateReq req) {
+        return updateAnnouncement(null, req);
+    }
+
     /** 管理端在线保存站内公告（无需重新发版） */
     @PutMapping("/api/admin/announcement")
-    public Map<String, Object> updateAnnouncement(@Valid @RequestBody AnnouncementUpdateReq req) {
+    public Map<String, Object> updateAnnouncement(@AuthenticationPrincipal UUID adminId,
+                                                  @Valid @RequestBody AnnouncementUpdateReq req) {
         String version = trim(req == null ? null : req.version());
         String title = trim(req == null ? null : req.title());
         if (version.isEmpty() || title.isEmpty()) {
@@ -134,6 +157,11 @@ public class AnnouncementController {
         updated.put("items", itemsObj);
         updated.put("history", historyObj);
         cache = new CachedEntry(updated, System.currentTimeMillis());
+        if (audit != null) {
+            audit.record(adminId, "announcement.update", "announcement", "1",
+                    "发布站内公告版本 " + version + "（" + title + "）",
+                    null, Map.of("version", version, "title", title, "itemCount", itemsObj.size()));
+        }
         return updated;
     }
 

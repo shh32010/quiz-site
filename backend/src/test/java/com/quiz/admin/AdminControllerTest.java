@@ -1,46 +1,48 @@
 package com.quiz.admin;
 
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 /**
- * 管理后台控制器单元测试（验证反馈筛选与标记处理）。
+ * 管理后台概览与趋势控制器单元测试：验证扩展指标大盘与来源/学习趋势聚合返回。
  */
 class AdminControllerTest {
 
     @Test
-    void feedbackFiltersPendingByDefaultAndSupportsAll() {
+    void statsReturnsCoreAndExtendedDashboardMetrics() {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
-        when(jdbc.queryForList(anyString())).thenReturn(List.of());
+        when(jdbc.queryForMap(contains("usersUnlimited"))).thenReturn(Map.of(
+                "users", 120,
+                "usersUnlimited", 5,
+                "activeQuestions", 44096,
+                "feedbackPending", 2
+        ));
 
         AdminController controller = new AdminController(jdbc);
-        controller.feedback("pending");
-        controller.feedback("all");
+        Map<String, Object> res = controller.stats();
 
-        ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
-        verify(jdbc, times(2)).queryForList(sqlCaptor.capture());
-
-        List<String> sqls = sqlCaptor.getAllValues();
-        assertThat(sqls.get(0)).contains("f.status = 'open'");
-        assertThat(sqls.get(1)).doesNotContain("and f.status = 'open'");
+        assertThat(res.get("users")).isEqualTo(120);
+        assertThat(res.get("usersUnlimited")).isEqualTo(5);
+        assertThat(res.get("activeQuestions")).isEqualTo(44096);
     }
 
     @Test
-    void resolveUpdatesStatusAndAdminNote() {
+    void visitsClampsDaysAndReturnsReferrersAndLearningTrend() {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
-        when(jdbc.update(anyString(), eq("已核实修正"), eq(57L))).thenReturn(1);
+        when(jdbc.queryForMap(anyString(), eq(90))).thenReturn(Map.of("pv", 500, "uv", 120, "mobilePv", 300));
+        when(jdbc.queryForList(anyString(), any(Object[].class))).thenReturn(List.of());
 
         AdminController controller = new AdminController(jdbc);
-        Map<String, Object> res = controller.resolve(57L, Map.of("note", "已核实修正"));
+        Map<String, Object> res = controller.visits(365);
 
-        assertThat(res.get("updated")).isEqualTo(1);
+        assertThat(res.get("days")).isEqualTo(90);
+        assertThat(res).containsKeys("summary", "daily", "learningDaily", "top", "referrers");
     }
 }
