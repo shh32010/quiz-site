@@ -2279,6 +2279,13 @@ CREATE INDEX idx_q_cat_l1_ok ON public.t_question USING btree (cat_l1) WHERE ((N
 
 
 --
+-- Name: idx_q_cat_l1_type_id_ok; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_q_cat_l1_type_id_ok ON public.t_question USING btree (cat_l1, question_type, id) WHERE ((NOT deleted) AND (review_status = 'ok'::text));
+
+
+--
 -- Name: idx_q_cat_l2_ok; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -2304,6 +2311,13 @@ CREATE INDEX idx_q_chapter ON public.t_question USING btree (chapter_id) WHERE (
 --
 
 CREATE INDEX idx_q_chapter_ok ON public.t_question USING btree (chapter_id) WHERE ((NOT deleted) AND (review_status = 'ok'::text));
+
+
+--
+-- Name: idx_q_chapter_type_id_ok; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_q_chapter_type_id_ok ON public.t_question USING btree (chapter_id, question_type, id) WHERE ((NOT deleted) AND (review_status = 'ok'::text));
 
 
 --

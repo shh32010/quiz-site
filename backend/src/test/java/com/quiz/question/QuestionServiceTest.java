@@ -12,7 +12,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 /**
- * 题目浏览服务单元测试：验证 ILIKE 通配符转义与真题排序参数化。
+ * 题目浏览服务单元测试：验证 ILIKE 通配符转义、真题排序参数化、题型汇总推导 total 与零/越界页短路。
  */
 class QuestionServiceTest {
 
@@ -35,22 +35,71 @@ class QuestionServiceTest {
     @Test
     void pageUsesParameterizedPaperOrderWithoutStringInterpolation() {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
-        when(jdbc.queryForObject(contains("from v_question_public"), eq(Integer.class), any(Object[].class)))
-                .thenReturn(0);
         when(jdbc.queryForList(contains("group by question_type"), any(Object[].class)))
-                .thenReturn(List.of());
+                .thenReturn(List.of(Map.of("type", 1, "count", 5L)));
         ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
-        when(jdbc.queryForList(sqlCaptor.capture(), any(Object[].class)))
+        when(jdbc.queryForList(argThat(s -> s != null && s.contains("limit ? offset ?")), any(Object[].class)))
                 .thenReturn(List.of());
 
         QuestionService service = new QuestionService(jdbc);
         Map<String, Object> res = service.page(null, null, 280, null, null, null, 1, 20);
 
-        assertThat(res.get("total")).isEqualTo(0);
-        String sql = sqlCaptor.getValue();
+        assertThat(res.get("total")).isEqualTo(5);
+        verify(jdbc, never()).queryForObject(anyString(), eq(Integer.class), any(Object[].class));
+        verify(jdbc, times(2)).queryForList(sqlCaptor.capture(), any(Object[].class));
+        String sql = sqlCaptor.getAllValues().get(1);
         assertThat(sql).contains("e.paper_id = ?");
         assertThat(sql).doesNotContain("e.paper_id = 280");
         assertThat(sql).contains("case when v_question_public.has_image then");
+    }
+
+    @Test
+    void pageDerivesTotalFromTypeCountsWithoutExtraCountQuery() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.queryForList(contains("group by question_type"), any(Object[].class)))
+                .thenReturn(List.of(
+                        Map.of("type", (short) 1, "count", 5L),
+                        Map.of("type", (short) 2, "count", 3)
+                ));
+        when(jdbc.queryForList(argThat(s -> s != null && s.contains("limit ? offset ?")), any(Object[].class)))
+                .thenReturn(List.of(Map.of("id", 1001)));
+
+        QuestionService service = new QuestionService(jdbc);
+
+        Map<String, Object> allTypes = service.page(null, "A", null, null, null, null, 1, 20);
+        assertThat(allTypes.get("total")).isEqualTo(8);
+
+        Map<String, Object> onlyType2 = service.page(null, "A", null, null, null, 2, 1, 20);
+        assertThat(onlyType2.get("total")).isEqualTo(3);
+
+        Map<String, Object> missingType = service.page(null, "A", null, null, null, 4, 1, 20);
+        assertThat(missingType.get("total")).isEqualTo(0);
+
+        verify(jdbc, never()).queryForObject(anyString(), eq(Integer.class), any(Object[].class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pageShortCircuitsRowQueryWhenTotalIsZeroOrOffsetExceedsTotal() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.queryForList(contains("group by question_type"), any(Object[].class)))
+                .thenReturn(
+                        List.of(),
+                        List.of(Map.of("type", 1, "count", 3L))
+                );
+
+        QuestionService service = new QuestionService(jdbc);
+
+        Map<String, Object> empty = service.page(40, null, null, null, null, null, 1, 20);
+        assertThat(empty.get("total")).isEqualTo(0);
+        assertThat((List<?>) empty.get("rows")).isEmpty();
+
+        Map<String, Object> outOfRange = service.page(40, null, null, null, null, null, 2, 20);
+        assertThat(outOfRange.get("total")).isEqualTo(3);
+        assertThat((List<?>) outOfRange.get("rows")).isEmpty();
+
+        verify(jdbc, never()).queryForList(argThat(s -> s != null && s.contains("limit ? offset ?")), any(Object[].class));
+        verify(jdbc, never()).queryForObject(anyString(), eq(Integer.class), any(Object[].class));
     }
 
     @Test

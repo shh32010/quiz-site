@@ -137,12 +137,16 @@ public class QuestionService {
             args.add(questionType);
         }
 
-        Integer total = jdbc.queryForObject(
-                "select count(*) from v_question_public " + where, Integer.class, args.toArray());
         List<Map<String, Object>> typeCounts = jdbc.queryForList(
                 "select question_type as \"type\", count(*) as \"count\" from v_question_public "
                         + baseWhere + " group by question_type order by question_type",
                 baseArgs.toArray());
+
+        int total = deriveTotal(typeCounts, questionType);
+        if (total == 0 || offset >= total) {
+            return Map.of("total", total, "page", page, "size", size,
+                    "rows", List.of(), "typeCounts", typeCounts);
+        }
 
         // 真题按卷面顺序（参数化绑定 paperId，避免污染 SQL 执行计划缓存）；其他按 id
         String orderBy;
@@ -160,8 +164,26 @@ public class QuestionService {
                 "select " + COLS + " from v_question_public " + where
                         + orderBy + " limit ? offset ?", args.toArray());
 
-        return Map.of("total", total == null ? 0 : total, "page", page, "size", size,
+        return Map.of("total", total, "page", page, "size", size,
                 "rows", rows, "typeCounts", typeCounts);
+    }
+
+    /** 由单次题型分布查询直接推导总题数，省去重复全表 count(*) 扫表 */
+    private static int deriveTotal(List<Map<String, Object>> typeCounts, Integer questionType) {
+        if (typeCounts == null || typeCounts.isEmpty()) {
+            return 0;
+        }
+        boolean filterByType = questionType != null && questionType >= 1 && questionType <= 5;
+        long sum = 0;
+        for (Map<String, Object> row : typeCounts) {
+            long cnt = row.get("count") instanceof Number n ? n.longValue() : 0L;
+            if (!filterByType) {
+                sum += cnt;
+            } else if (row.get("type") instanceof Number t && t.intValue() == questionType) {
+                return Math.toIntExact(cnt);
+            }
+        }
+        return filterByType ? 0 : Math.toIntExact(sum);
     }
 
     /**

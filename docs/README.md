@@ -66,6 +66,7 @@ docs/
 | [`sql/schema_admin_upgrade_20261126.sql`](sql/schema_admin_upgrade_20261126.sql) | 管理后台升级：`profiles.disabled`、`admin_audit_log` 只追加审计表与受控非金标题快修/回滚函数 |
 | [`sql/schema_review_hardening_20261210.sql`](sql/schema_review_hardening_20261210.sql) | 首轮审查加固：填空分号防呆、改题会话重算 `session_question` 口径对齐、AI 配额上海时区、多选去重判分与高频索引 |
 | [`sql/schema_security_revoke_public_20261210.sql`](sql/schema_security_revoke_public_20261210.sql) | 第二批权限收口：撤销其余历史 `SECURITY DEFINER` 函数对 `PUBLIC` 的默认执行权并仅授予 `quiz_app` |
+| [`sql/schema_query_perf_indexes_20261210.sql`](sql/schema_query_perf_indexes_20261210.sql) | 查询性能优化：补充课程与章节按题型筛选覆盖部分索引 `idx_q_chapter_type_id_ok` / `idx_q_cat_l1_type_id_ok` |
 
 ---
 

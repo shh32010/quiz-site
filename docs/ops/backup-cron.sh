@@ -4,9 +4,17 @@
 set -euo pipefail
 
 DIR=/opt/quiz-backups
+BACKUP_GROUP=quizbackup
 mkdir -p "$DIR"
-chown postgres:postgres "$DIR" 2>/dev/null || true
-chmod 700 "$DIR" 2>/dev/null || true
+if getent group "$BACKUP_GROUP" >/dev/null 2>&1; then
+  chown postgres:"$BACKUP_GROUP" "$DIR" 2>/dev/null || true
+  chmod 750 "$DIR" 2>/dev/null || true
+  FILE_MODE=640
+else
+  chown postgres:postgres "$DIR" 2>/dev/null || true
+  chmod 700 "$DIR" 2>/dev/null || true
+  FILE_MODE=600
+fi
 
 LOG=/var/log/quiz-backup.log
 LOCKFILE=/var/lock/quiz-backup.lock
@@ -24,10 +32,16 @@ echo "[$(date '+%F %T')] 开始 pg_dump" >> "$LOG"
 if sudo -u postgres pg_dump -d quiz -Fc -f "$TMP_DUMP" >> "$LOG" 2>&1 \
    && [ -s "$TMP_DUMP" ] \
    && pg_restore -l "$TMP_DUMP" >/dev/null 2>>"$LOG"; then
-  chmod 600 "$TMP_DUMP" 2>/dev/null || true
+  if getent group "$BACKUP_GROUP" >/dev/null 2>&1; then
+    chgrp "$BACKUP_GROUP" "$TMP_DUMP" 2>/dev/null || true
+  fi
+  chmod "$FILE_MODE" "$TMP_DUMP" 2>/dev/null || true
   mv -f "$TMP_DUMP" "$FINAL_DUMP"
   sha256sum "$FINAL_DUMP" | awk '{print $1}' > "$FINAL_DUMP.sha256"
-  chmod 600 "$FINAL_DUMP.sha256" 2>/dev/null || true
+  if getent group "$BACKUP_GROUP" >/dev/null 2>&1; then
+    chgrp "$BACKUP_GROUP" "$FINAL_DUMP.sha256" 2>/dev/null || true
+  fi
+  chmod "$FILE_MODE" "$FINAL_DUMP.sha256" 2>/dev/null || true
   echo "[$(date '+%F %T')] 完成: quiz-$TS.dump ($(du -h "$FINAL_DUMP" | cut -f1))" >> "$LOG"
 else
   rm -f "$TMP_DUMP"
@@ -45,10 +59,16 @@ if [ "$(date +%u)" = "7" ]; then
   if tar -czf "$TMP_ASSETS" -C /opt quiz-assets >> "$LOG" 2>&1 \
      && [ -s "$TMP_ASSETS" ] \
      && tar -tzf "$TMP_ASSETS" >/dev/null 2>>"$LOG"; then
-    chmod 600 "$TMP_ASSETS" 2>/dev/null || true
+    if getent group "$BACKUP_GROUP" >/dev/null 2>&1; then
+      chgrp "$BACKUP_GROUP" "$TMP_ASSETS" 2>/dev/null || true
+    fi
+    chmod "$FILE_MODE" "$TMP_ASSETS" 2>/dev/null || true
     mv -f "$TMP_ASSETS" "$FINAL_ASSETS"
     sha256sum "$FINAL_ASSETS" | awk '{print $1}' > "$FINAL_ASSETS.sha256"
-    chmod 600 "$FINAL_ASSETS.sha256" 2>/dev/null || true
+    if getent group "$BACKUP_GROUP" >/dev/null 2>&1; then
+      chgrp "$BACKUP_GROUP" "$FINAL_ASSETS.sha256" 2>/dev/null || true
+    fi
+    chmod "$FILE_MODE" "$FINAL_ASSETS.sha256" 2>/dev/null || true
     echo "[$(date '+%F %T')] 图片备份完成: assets-$TS.tar.gz ($(du -h "$FINAL_ASSETS" | cut -f1))" >> "$LOG"
   else
     rm -f "$TMP_ASSETS"
