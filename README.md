@@ -76,6 +76,8 @@ npm run test:e2e     # 离线双视口 Playwright 端到端测试
 
 环境变量通过 `EnvironmentFile` 注入（`/opt/quiz-site/.dbapp.env`、`.backend.env`），**不入库**。
 
+可用性监控：由独立外部节点运行的 Uptime Kuma 定时拨测 `/api/health`、前端首页、TLS 证书有效期与 HTTPS 443 端口（面板与凭据信息仅保存在本机 `docs/project/STATUS.md`，不入库）。
+
 ## 核心接口概览
 
 | 方法 | 路径 | 说明 |
