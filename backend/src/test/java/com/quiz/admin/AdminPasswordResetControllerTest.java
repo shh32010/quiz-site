@@ -1,6 +1,8 @@
 package com.quiz.admin;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -126,5 +128,42 @@ class AdminPasswordResetControllerTest {
         assertThat(res.get("ok")).isEqualTo(true);
         verify(jdbc).update(contains("insert into admin_audit_log"),
                 eq(adminId), eq("pwd.reject"), eq("reset_request"), eq("25"), anyString(), any(), any());
+    }
+
+    @Test
+    void auditFailureFailsClosedInsideTransactionAndAutoRejectWritesAuditLog() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+        TransactionTemplate tx = syncTx();
+        AdminAuditService audit = mock(AdminAuditService.class);
+        UUID adminId = UUID.randomUUID();
+        UUID targetId = UUID.randomUUID();
+
+        // 1) reset 与 resetRequest 的审计必须落在 tx.execute 内部，且审计失败时直接抛出回滚
+        when(jdbc.queryForList(contains("from profiles where lower(username)"), eq("student1")))
+                .thenReturn(List.of(Map.of("id", targetId, "username", "student1", "role", "user")));
+        when(encoder.encode(anyString())).thenReturn("hashed-temp");
+        doThrow(new DataAccessResourceFailureException("audit table down"))
+                .when(audit).record(eq(adminId), eq("pwd.reset"), eq("user"), eq("student1"), anyString(), isNull(), isNull());
+
+        AdminPasswordResetController controller = new AdminPasswordResetController(jdbc, encoder, tx, audit);
+        assertThatThrownBy(() -> controller.reset(adminId, new AdminPasswordResetController.ResetReq("student1")))
+                .isInstanceOf(DataAccessResourceFailureException.class);
+        InOrder inOrder = inOrder(tx, audit);
+        inOrder.verify(tx).execute(any());
+        inOrder.verify(audit).record(eq(adminId), eq("pwd.reset"), eq("user"), eq("student1"), anyString(), isNull(), isNull());
+
+        // 2) 工单目标不存在自动驳回时，应写入 pwd.reject 审计留痕
+        reset(jdbc, audit);
+        when(jdbc.queryForList(contains("where id = ? and status = 'open'"), eq(30L)))
+                .thenReturn(List.of(Map.of("username", "missing_user")));
+        when(jdbc.queryForList(contains("from profiles where lower(username)"), eq("missing_user")))
+                .thenReturn(List.of());
+        when(jdbc.update(contains("set status = 'rejected'"), eq("用户不存在"), eq(30L))).thenReturn(1);
+
+        assertThatThrownBy(() -> controller.resetRequest(adminId, 30L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("用户不存在");
+        verify(audit).record(eq(adminId), eq("pwd.reject"), eq("reset_request"), eq("30"), anyString(), isNull(), any());
     }
 }

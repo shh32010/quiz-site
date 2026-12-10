@@ -109,7 +109,10 @@ public class AdminUserController {
         }
         Map<String, Object> target = loadMutableUser(id);
         String oldRole = String.valueOf(target.get("role"));
-        jdbc.update("update profiles set role = ? where id = ? and role <> 'admin'", nextRole, id);
+        int updated = jdbc.update("update profiles set role = ? where id = ? and role <> 'admin'", nextRole, id);
+        if (updated == 0) {
+            throw new IllegalStateException("目标账号状态已变更或受保护，操作未生效");
+        }
 
         audit.record(adminId, "user.role", "user", id.toString(),
                 "修改用户「" + target.get("username") + "」角色：" + oldRole + " -> " + nextRole,
@@ -118,7 +121,7 @@ public class AdminUserController {
         return Map.of("ok", true, "id", id, "role", nextRole);
     }
 
-    /** 停用或解封账号；停用时递增 token_version 秒级吊销全端会话 */
+    /** 停用或解封账号；停用时递增 token_version 秒级吊销全端会话并作废一次性令牌 */
     @Transactional
     @PutMapping("/{id}/status")
     public Map<String, Object> updateStatus(@AuthenticationPrincipal UUID adminId,
@@ -131,11 +134,20 @@ public class AdminUserController {
         Map<String, Object> target = loadMutableUser(id);
         boolean oldDisabled = Boolean.TRUE.equals(target.get("disabled"));
 
-        // SQL 层再加 role <> 'admin' 兜底，防止并发提权后被误改
+        // SQL 层再加 role <> 'admin' 兜底并校验受影响行数，防止并发提权后仍写伪审计
+        int updated;
         if (disable) {
-            jdbc.update("update profiles set disabled = true, token_version = coalesce(token_version, 0) + 1 where id = ? and role <> 'admin'", id);
+            updated = jdbc.update("update profiles set disabled = true, token_version = coalesce(token_version, 0) + 1 where id = ? and role <> 'admin'", id);
+            if (updated == 0) {
+                throw new IllegalStateException("目标账号状态已变更或受保护，操作未生效");
+            }
+            jdbc.update("update password_reset_token set used_at = now() where profile_id = ? and used_at is null", id);
+            jdbc.update("update email_verification_token set used_at = now() where profile_id = ? and used_at is null", id);
         } else {
-            jdbc.update("update profiles set disabled = false where id = ? and role <> 'admin'", id);
+            updated = jdbc.update("update profiles set disabled = false where id = ? and role <> 'admin'", id);
+            if (updated == 0) {
+                throw new IllegalStateException("目标账号状态已变更或受保护，操作未生效");
+            }
         }
 
         audit.record(adminId,
@@ -153,7 +165,10 @@ public class AdminUserController {
     @PostMapping("/{id}/kick")
     public Map<String, Object> kick(@AuthenticationPrincipal UUID adminId, @PathVariable UUID id) {
         Map<String, Object> target = loadMutableUser(id);
-        jdbc.update("update profiles set token_version = coalesce(token_version, 0) + 1 where id = ? and role <> 'admin'", id);
+        int updated = jdbc.update("update profiles set token_version = coalesce(token_version, 0) + 1 where id = ? and role <> 'admin'", id);
+        if (updated == 0) {
+            throw new IllegalStateException("目标账号状态已变更或受保护，操作未生效");
+        }
         audit.record(adminId, "user.kick", "user", id.toString(),
                 "强制下线用户「" + target.get("username") + "」全端会话", null, null);
         return Map.of("ok", true, "id", id);

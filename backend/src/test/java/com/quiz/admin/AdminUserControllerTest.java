@@ -61,6 +61,14 @@ class AdminUserControllerTest {
 
         when(jdbc.queryForList(contains("from profiles where id = ?"), eq(studentId)))
                 .thenReturn(List.of(Map.of("id", studentId, "username", "alice", "role", "user", "disabled", false)));
+        when(jdbc.update(eq("update profiles set role = ? where id = ? and role <> 'admin'"), eq("unlimited"), eq(studentId)))
+                .thenReturn(1);
+        when(jdbc.update(contains("set disabled = true, token_version = coalesce(token_version, 0) + 1"), eq(studentId)))
+                .thenReturn(1);
+        when(jdbc.update(contains("set disabled = false"), eq(studentId)))
+                .thenReturn(1);
+        when(jdbc.update(contains("set token_version = coalesce(token_version, 0) + 1"), eq(studentId)))
+                .thenReturn(1);
 
         AdminUserController controller = new AdminUserController(jdbc, audit);
 
@@ -70,10 +78,49 @@ class AdminUserControllerTest {
         verify(jdbc).update(eq("update profiles set role = ? where id = ? and role <> 'admin'"), eq("unlimited"), eq(studentId));
         verify(jdbc).update(contains("insert into admin_audit_log"), eq(adminId), eq("user.role"), eq("user"), eq(studentId.toString()), anyString(), any(), any());
 
-        // 2. 禁用账号时同步递增 token_version 秒级踢下线
+        // 2. 禁用账号时同步递增 token_version 秒级踢下线并作废一次性重置/验证令牌
         Map<String, Object> statusRes = controller.updateStatus(adminId, studentId, new AdminUserController.StatusReq(true));
         assertThat(statusRes.get("disabled")).isEqualTo(true);
         verify(jdbc).update(contains("set disabled = true, token_version = coalesce(token_version, 0) + 1"), eq(studentId));
+        verify(jdbc).update(contains("update password_reset_token set used_at = now()"), eq(studentId));
+        verify(jdbc).update(contains("update email_verification_token set used_at = now()"), eq(studentId));
         verify(jdbc).update(contains("insert into admin_audit_log"), eq(adminId), eq("user.disable"), eq("user"), eq(studentId.toString()), anyString(), any(), any());
+
+        // 3. 解封账号与单独强制踢下线均写入对应审计
+        Map<String, Object> enableRes = controller.updateStatus(adminId, studentId, new AdminUserController.StatusReq(false));
+        assertThat(enableRes.get("disabled")).isEqualTo(false);
+        verify(jdbc).update(contains("insert into admin_audit_log"), eq(adminId), eq("user.enable"), eq("user"), eq(studentId.toString()), anyString(), any(), any());
+
+        Map<String, Object> kickRes = controller.kick(adminId, studentId);
+        assertThat(kickRes.get("ok")).isEqualTo(true);
+        verify(jdbc).update(contains("insert into admin_audit_log"), eq(adminId), eq("user.kick"), eq("user"), eq(studentId.toString()), anyString(), any(), any());
+    }
+
+    @Test
+    void abortsAndSkipsAuditWhenConcurrentAdminPromotionCausesZeroRowsUpdated() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        AdminAuditService audit = new AdminAuditService(jdbc, new ObjectMapper());
+        UUID adminId = UUID.randomUUID();
+        UUID studentId = UUID.randomUUID();
+
+        when(jdbc.queryForList(contains("from profiles where id = ?"), eq(studentId)))
+                .thenReturn(List.of(Map.of("id", studentId, "username", "alice", "role", "user", "disabled", false)));
+        // 模拟读取后目标账号并发被提权为 admin，导致条件更新返回 0 行
+        when(jdbc.update(anyString(), any(), any())).thenReturn(0);
+        when(jdbc.update(anyString(), eq(studentId))).thenReturn(0);
+
+        AdminUserController controller = new AdminUserController(jdbc, audit);
+
+        assertThatThrownBy(() -> controller.updateRole(adminId, studentId, new AdminUserController.RoleReq("unlimited")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("未生效");
+        assertThatThrownBy(() -> controller.updateStatus(adminId, studentId, new AdminUserController.StatusReq(true)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("未生效");
+        assertThatThrownBy(() -> controller.kick(adminId, studentId))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("未生效");
+
+        verify(jdbc, never()).update(contains("insert into admin_audit_log"), any(), anyString(), anyString(), anyString(), anyString(), any(), any());
     }
 }

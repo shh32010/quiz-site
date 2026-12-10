@@ -63,7 +63,8 @@ quiz:
   mail:
     from: ${QUIZ_MAIL_FROM:}         # 发信地址，如 noreply@mail.teacher-wishes.asia
   cors:
-    allowed-origins: ${QUIZ_CORS:https://101-37-14-222.sslip.io,https://*.teacher-wishes.asia,http://101.37.14.222,http://localhost:3000}
+    # 生产环境由 QUIZ_CORS=https://quiz.teacher-wishes.asia 覆盖，移除本地 localhost 与通配/明文 IP 入口
+    allowed-origins: ${QUIZ_CORS:https://quiz.teacher-wishes.asia,http://localhost:3000}
   ai:
     base-url: ${QUIZ_AI_URL:https://api.deepseek.com}
     key: ${QUIZ_AI_KEY:${DEEPSEEK_API_KEY:}}

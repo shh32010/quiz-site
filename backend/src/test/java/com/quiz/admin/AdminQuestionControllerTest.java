@@ -100,4 +100,33 @@ class AdminQuestionControllerTest {
         verify(treeCache, times(1)).clear();
         verify(jdbc).update(contains("insert into admin_audit_log"), eq(adminId), eq("cache.evict"), eq("cache"), eq("chapterTree"), anyString(), any(), any());
     }
+
+    @Test
+    void updateAndRollbackTolerateRedisCacheClearFailureAndClearQuestionAiCacheAudits() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        CacheManager cacheManager = mock(CacheManager.class);
+        Cache brokenCache = mock(Cache.class);
+        doThrow(new RuntimeException("redis timeout")).when(brokenCache).clear();
+        when(cacheManager.getCache("chapterTree")).thenReturn(brokenCache);
+
+        AdminAuditService auditService = new AdminAuditService(jdbc, new ObjectMapper());
+        UUID adminId = UUID.randomUUID();
+        when(jdbc.queryForObject(contains("select admin_update_question("), eq(String.class), any(Object[].class)))
+                .thenReturn("{\"ok\":true,\"auditId\":201,\"questionId\":335001,\"judgeChanged\":false}");
+        when(jdbc.update("delete from ai_explain_cache where question_id = ?", 335001)).thenReturn(2);
+
+        AdminQuestionController controller = new AdminQuestionController(jdbc, new ObjectMapper(), cacheManager, null, auditService);
+        var req = new AdminQuestionController.QuestionUpdateReq(
+                "题干", "{\"A\":\"1\",\"B\":\"2\"}", "A", "解析", (short) 1, null, (short) 2, "ok", "good", false, "润色");
+
+        // 即使 Redis 缓存刷新失败，已提交的数据库快修仍应正常返回成功，不向外抛 500
+        Map<String, Object> updateRes = controller.update(adminId, 335001, req);
+        assertThat(updateRes.get("ok")).isEqualTo(true);
+        assertThat(updateRes.get("auditId")).isEqualTo(201);
+
+        Map<String, Object> aiRes = controller.clearQuestionAiCache(adminId, 335001);
+        assertThat(aiRes.get("removed")).isEqualTo(2);
+        verify(jdbc).update(contains("insert into admin_audit_log"),
+                eq(adminId), eq("cache.ai_question_evict"), eq("question"), eq("335001"), anyString(), any(), any());
+    }
 }

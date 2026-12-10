@@ -5,8 +5,9 @@ import { renderMathText } from '~/utils/math'
 import { resolveKnowledgeHref } from '~/utils/question'
 import {
   parseEditableOptions,
-  sameOptionContent,
+  resolveDraftOptionJson,
   serializeEditableOptions,
+  validateAdminQuestionDraft,
   willTriggerAnswerReset,
   type EditableOptionEntry,
 } from '~/utils/admin'
@@ -31,6 +32,7 @@ const ask = useConfirm()
 
 const loading = ref(false)
 const saving = ref(false)
+const clearingAiCache = ref(false)
 const error = ref('')
 const detail = ref<AdminQuestionDetailResponse | null>(null)
 const viewTab = ref<'edit' | 'preview'>('edit')
@@ -72,17 +74,9 @@ const images = computed<string[]>(() => {
 
 const serializedOptions = computed(() => serializeEditableOptions(questionType.value, optionEntries.value))
 
-/**
- * 实际提交的选项 JSON：
- * - 非选择题一律原样保留库中选项（避免判断题等丢失选项并误触发重算）；
- * - 选择题语义未变时回传原字符串，确保数据库判定为「未改选项」。
- */
-const draftOptionJson = computed<string | null>(() => {
-  const original = q.value?.optionJson ?? null
-  if (!isChoice.value) return original
-  const next = serializedOptions.value
-  return sameOptionContent(original, next) ? original : (next || null)
-})
+const draftOptionJson = computed<string | null>(() =>
+  resolveDraftOptionJson(q.value?.questionType, questionType.value, q.value?.optionJson, serializedOptions.value),
+)
 
 const resetTriggered = computed(() => {
   if (!q.value) return false
@@ -134,6 +128,8 @@ async function fetchDetail() {
   if (!props.modelValue || !props.questionId) return
   const seq = ++fetchSeq
   const targetId = props.questionId
+  // 切换题目时先清空上一题残留快照，避免加载失败时仍显示并误提交旧题
+  detail.value = null
   loading.value = true
   error.value = ''
   try {
@@ -179,19 +175,25 @@ function openImage(idx: number) {
   lightboxOpen.value = true
 }
 
+function normalizedBlankCount(): number | null {
+  const raw = blankCount.value as unknown
+  if (raw === null || raw === undefined || String(raw).trim() === '') return null
+  return Number(raw)
+}
+
 async function saveChanges() {
   if (!q.value || isGolden.value || saving.value) return
   error.value = ''
-  if (!stem.value.trim()) {
-    error.value = '题干不能为空'
-    return
-  }
-  if (!correct.value.trim()) {
-    error.value = '标准答案不能为空'
-    return
-  }
-  if (isChoice.value && !draftOptionJson.value) {
-    error.value = '单选/多选题至少需要填写有效选项'
+  const validationErr = validateAdminQuestionDraft({
+    stem: stem.value,
+    correct: correct.value,
+    questionType: questionType.value,
+    score: score.value,
+    blankCount: blankCount.value,
+    optionJson: draftOptionJson.value,
+  })
+  if (validationErr) {
+    error.value = validationErr
     return
   }
   const qid = q.value.id
@@ -214,9 +216,9 @@ async function saveChanges() {
       correct: correct.value,
       analysis: analysis.value,
       questionType: questionType.value,
-      // 原样提交空数，不为历史 null 值自动补 1，避免误判为「填空数变更」
-      blankCount: blankCount.value,
-      score: score.value,
+      // 将空字符串归一化为 null，不为历史 null 值自动补 1，避免误判为「填空数变更」
+      blankCount: normalizedBlankCount(),
+      score: Number(score.value),
       reviewStatus: reviewStatus.value,
       qcGrade: qcGrade.value,
       forceResetAnswers: forceResetAnswers.value,
@@ -236,22 +238,25 @@ async function saveChanges() {
 }
 
 async function clearAiCache() {
-  if (!q.value) return
+  if (!q.value || clearingAiCache.value) return
+  clearingAiCache.value = true
   try {
     const r = await api.del<{ removed: number }>(`/api/admin/questions/${q.value.id}/ai-cache`)
     toast.show(`已清除本题 AI 解析缓存 ${r.removed} 条`, 'success')
     await fetchDetail()
   } catch (e: unknown) {
     toast.show(e instanceof Error ? e.message : '清理 AI 缓存失败', 'error')
+  } finally {
+    clearingAiCache.value = false
   }
 }
 
 async function rollbackToAudit(auditId: number) {
-  if (!q.value) return
+  if (!q.value || saving.value) return
   const qid = q.value.id
   const ok = await ask({
     title: '回滚题目版本',
-    message: `确定将题目 #${qid} 恢复至审计记录 #${auditId} 修改前的快照吗？`,
+    message: `确定将题目 #${qid} 恢复至审计记录 #${auditId} 修改前的快照吗？若回滚涉及答案/选项/分值等判分字段，将重新清理当前作答记录并重算会话成绩（先前已被删除的历史作答无法随回滚恢复）。`,
     confirmText: '确认回滚',
     danger: true,
   })
@@ -376,7 +381,7 @@ function fmtShortTime(v?: string | null) {
         <div v-if="images.length" class="space-y-1.5">
           <span class="text-xs text-fg-secondary">题目配图（点击可放大核对）</span>
           <div class="flex flex-wrap gap-2">
-            <button v-for="(src, idx) in images" :key="src" type="button"
+            <button v-for="(src, idx) in images" :key="`${src}-${idx}`" type="button"
                     class="cursor-zoom-in rounded-lg border border-line-subtle p-1 hover:border-brand"
                     @click="openImage(idx)">
               <img :src="src" alt="题目配图" class="max-h-32 w-auto object-contain" />
@@ -409,7 +414,7 @@ function fmtShortTime(v?: string | null) {
               标准答案
               <span v-if="questionType === 2" class="text-fg-muted">（多选如 A,B,C）</span>
               <span v-else-if="questionType === 3" class="text-fg-muted">（判断：A=正确，B=错误）</span>
-              <span v-else-if="questionType === 4" class="text-fg-muted">（多空换行分隔，同空备选答案用 ¦ 分隔）</span>
+              <span v-else-if="questionType === 4" class="text-fg-muted">（多空用中文分号 ； 分隔，同空备选答案用 ¦ 分隔）</span>
             </span>
             <div v-if="questionType === 3" class="flex gap-2 pt-0.5">
               <button type="button" :disabled="isGolden"
@@ -466,7 +471,7 @@ function fmtShortTime(v?: string | null) {
       <div v-else class="space-y-3 rounded-xl border border-line-subtle bg-surface-card p-4">
         <p class="whitespace-pre-wrap break-words text-sm leading-6 text-fg-primary" v-html="renderMathText(stem)" />
         <div v-if="images.length" class="flex flex-wrap gap-2">
-          <img v-for="src in images" :key="src" :src="src" alt="题目配图" class="max-h-52 rounded-lg border border-line-subtle" />
+          <img v-for="(src, idx) in images" :key="`preview-${src}-${idx}`" :src="src" alt="题目配图" class="max-h-52 rounded-lg border border-line-subtle" />
         </div>
         <ul v-if="isChoice" class="space-y-1.5 text-sm">
           <li v-for="opt in optionEntries.filter(o => o.text.trim())" :key="opt.key"
@@ -501,10 +506,10 @@ function fmtShortTime(v?: string | null) {
         <div class="mt-3 space-y-3 border-t border-line-subtle pt-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-fg-secondary">持久化 AI 缓存：{{ detail.aiCaches.length }} 条</span>
-            <button v-if="detail.aiCaches.length" type="button"
-                    class="min-h-9 rounded-lg border border-line-strong px-3 text-xs text-fg-primary hover:border-danger-fg hover:text-danger-fg"
+            <button v-if="detail.aiCaches.length" type="button" :disabled="clearingAiCache"
+                    class="min-h-9 rounded-lg border border-line-strong px-3 text-xs text-fg-primary hover:border-danger-fg hover:text-danger-fg disabled:opacity-50"
                     @click="clearAiCache">
-              清除本题 AI 缓存（下次重新生成）
+              {{ clearingAiCache ? '清理中…' : '清除本题 AI 缓存（下次重新生成）' }}
             </button>
           </div>
           <ul v-if="detail.aiCaches.length" class="space-y-1.5">
@@ -525,8 +530,8 @@ function fmtShortTime(v?: string | null) {
                 <p class="truncate font-medium text-fg-primary">#{{ a.id }} · {{ a.summary }}</p>
                 <p class="text-[11px] text-fg-muted">{{ a.adminUsername || 'admin' }} · {{ fmtShortTime(a.createdAt) }}</p>
               </div>
-              <button v-if="a.beforeJson && !isGolden" type="button"
-                      class="min-h-9 shrink-0 rounded-lg border border-line-strong px-2.5 text-xs text-brand hover:bg-brand-soft"
+              <button v-if="a.beforeJson && !isGolden" type="button" :disabled="saving"
+                      class="min-h-9 shrink-0 rounded-lg border border-line-strong px-2.5 text-xs text-brand hover:bg-brand-soft disabled:opacity-50"
                       @click="rollbackToAudit(a.id)">
                 回滚到此修改前
               </button>

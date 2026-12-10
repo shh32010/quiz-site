@@ -64,6 +64,8 @@ docs/
 | [`sql/schema_p1_indexes_and_kb_20261125.sql`](sql/schema_p1_indexes_and_kb_20261125.sql) | `ai_quota_refund()` 失败退额函数、`kb_entry.search_text` 双触发器与 8 个核心覆盖/部分唯一索引 |
 | [`sql/schema_p2_gold_trigger_20261126.sql`](sql/schema_p2_gold_trigger_20261126.sql) | 金标触发器 `WHEN (OLD.is_golden IS TRUE)` 行级裁剪与 `info_text_content_id` 保护升级 |
 | [`sql/schema_admin_upgrade_20261126.sql`](sql/schema_admin_upgrade_20261126.sql) | 管理后台升级：`profiles.disabled`、`admin_audit_log` 只追加审计表与受控非金标题快修/回滚函数 |
+| [`sql/schema_review_hardening_20261210.sql`](sql/schema_review_hardening_20261210.sql) | 首轮审查加固：填空分号防呆、改题会话重算 `session_question` 口径对齐、AI 配额上海时区、多选去重判分与高频索引 |
+| [`sql/schema_security_revoke_public_20261210.sql`](sql/schema_security_revoke_public_20261210.sql) | 第二批权限收口：撤销其余历史 `SECURITY DEFINER` 函数对 `PUBLIC` 的默认执行权并仅授予 `quiz_app` |
 
 ---
 
@@ -76,7 +78,7 @@ docs/
 | [`nginx/quiz-security-headers.conf`](nginx/quiz-security-headers.conf) | HSTS / nosniff / X-Frame-Options / Referrer-Policy |
 | [`nginx/nginx-quiz-rate.conf`](nginx/nginx-quiz-rate.conf)、[`nginx/nginx-quiz-rate-locations.conf`](nginx/nginx-quiz-rate-locations.conf) | 接口限流区与 location 规则 |
 | [`ops/backup-cron.sh`](ops/backup-cron.sh) | 服务器每日 03:00 数据库 dump 与每周图片备份脚本 |
-| [`ops/verify_data.py`](ops/verify_data.py)、[`ops/knowledge_audit_20261028.sql`](ops/knowledge_audit_20261028.sql)、[`../scripts/ops/weekly_patrol.sql`](../scripts/ops/weekly_patrol.sql) | 题库/知识点/章节只读一致性校验、内容审计与每周报错/高错题巡检查询 |
+| [`ops/knowledge_audit_20261028.sql`](ops/knowledge_audit_20261028.sql)、[`../scripts/ops/weekly_patrol.sql`](../scripts/ops/weekly_patrol.sql) | 知识点内容审计与每周报错/高错题巡检查询 |
 | [`ops/final_check.sh`](ops/final_check.sh)、[`ops/test_practice.sh`](ops/test_practice.sh)、[`ops/health_check.sh`](ops/health_check.sh) | 部署后全链路冒烟验收脚本（含 HTTP 状态码与管理端权限强断言）及服务器资源/慢查询巡检脚本 |
 | [`ops/systemd/quiz-backend.service`](ops/systemd/quiz-backend.service)、[`ops/systemd/quiz-frontend.service`](ops/systemd/quiz-frontend.service) | 生产 systemd 服务单元脱敏归档模板 |
 | [`ops/ops_20261024.md`](ops/ops_20261024.md) | 2026-10-24 数据库索引、权限、`pg_stat_statements` 加固记录 |

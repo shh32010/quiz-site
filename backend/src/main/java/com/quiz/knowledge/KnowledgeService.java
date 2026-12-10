@@ -274,7 +274,8 @@ public class KnowledgeService {
             int size
     ) {
         int safeSize = Math.min(Math.max(size, 1), 200);
-        int offset = Math.max(0, (page - 1) * safeSize);
+        int safePage = Math.min(Math.max(page, 1), 100_000);
+        int offset = Math.max(0, (safePage - 1) * safeSize);
         String kw = q == null ? "" : q.trim();
         String like = "%" + escapeLike(kw) + "%";
 
@@ -341,7 +342,7 @@ public class KnowledgeService {
 
         return Map.of(
                 "total", total == null ? 0 : total,
-                "page", page,
+                "page", safePage,
                 "size", safeSize,
                 "rows", formatSearchSnippets(rows, kw)
         );

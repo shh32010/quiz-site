@@ -1,6 +1,8 @@
 package com.quiz.auth;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
@@ -117,5 +119,36 @@ class PasswordResetControllerTest {
         verify(jdbc).update(contains("created_at = now() - interval '50 seconds'"), anyString());
         verify(jdbc).update(contains("on conflict (lower(username)) where status = 'open' do nothing"),
                 eq("carol"), eq("carol@example.com"), anyString());
+    }
+
+    @Test
+    void resetConsumesValidTokenIncrementsVersionAndRejectsInvalidOrTooLongPassword() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UserRepository users = mock(UserRepository.class);
+        MailService mail = mock(MailService.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+
+        UUID uid = UUID.randomUUID();
+        when(jdbc.queryForList(contains("update password_reset_token"), anyString()))
+                .thenReturn(List.of(Map.of("profile_id", uid)));
+        when(encoder.encode("newPass123")).thenReturn("hashed-new");
+
+        PasswordResetController controller = new PasswordResetController(jdbc, users, mail, encoder, Runnable::run);
+        ResponseEntity<?> ok = controller.reset(new PasswordResetController.ResetReq("valid-token", "newPass123"));
+        assertThat(ok.getStatusCode()).isEqualTo(HttpStatus.OK);
+        verify(jdbc).update(contains("token_version = coalesce(token_version, 0) + 1"), eq("hashed-new"), eq(uid));
+        verify(jdbc).update(contains("update password_reset_request"), eq(uid));
+
+        // 停用账号或无效/过期令牌 -> 400 且绝不更新密码
+        reset(jdbc);
+        when(jdbc.queryForList(contains("update password_reset_token"), anyString()))
+                .thenReturn(List.of());
+        ResponseEntity<?> invalid = controller.reset(new PasswordResetController.ResetReq("disabled-or-expired", "newPass123"));
+        assertThat(invalid.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        verify(jdbc, never()).update(contains("update profiles set password_hash"), any(), any());
+
+        // 超长密码（超出 BCrypt 72 字节约束）拦截返回 400
+        ResponseEntity<?> tooLong = controller.reset(new PasswordResetController.ResetReq("valid-token", "a".repeat(73)));
+        assertThat(tooLong.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
     }
 }

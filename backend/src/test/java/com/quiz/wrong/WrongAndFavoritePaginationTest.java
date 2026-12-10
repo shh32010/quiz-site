@@ -52,7 +52,7 @@ class WrongAndFavoritePaginationTest {
         when(jdbc.queryForObject(contains("select count(*) from favorite_question"), eq(Integer.class), eq(uid)))
                 .thenReturn(380);
         when(jdbc.queryForList(contains("from favorite_question f"), eq(uid), eq(50), eq(350)))
-                .thenReturn(List.of(Map.of("questionId", 360001, "questionType", 1, "stem", "第8页收藏")));
+                .thenReturn(List.of(Map.of("questionId", 360001, "questionType", 1, "stem", "第8页收藏", "reviewStatus", "ok", "available", true)));
 
         FavoriteController controller = new FavoriteController(jdbc);
         Map<String, Object> res = controller.list(uid, 8, 50);
@@ -61,6 +61,7 @@ class WrongAndFavoritePaginationTest {
         assertThat(res.get("page")).isEqualTo(8);
         assertThat(res.get("size")).isEqualTo(50);
         assertThat((List<?>) res.get("rows")).hasSize(1);
+        verify(jdbc).queryForList(contains("q.review_status as \"reviewStatus\""), eq(uid), eq(50), eq(350));
     }
 
     @Test

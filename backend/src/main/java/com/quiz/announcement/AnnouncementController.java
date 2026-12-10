@@ -13,6 +13,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.lang.Nullable;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -101,8 +102,8 @@ public class AnnouncementController {
             @Size(max = 1000, message = "公告副标题过长") String subtitle,
             @Size(max = 64, message = "公告日期过长") String date,
             @Size(max = 2000, message = "公告底部说明过长") String footnote,
-            List<Map<String, Object>> items,
-            List<Map<String, Object>> history
+            @Size(max = 50, message = "公告卡片最多 50 条") List<Map<String, Object>> items,
+            @Size(max = 200, message = "更新历史最多 200 条") List<Map<String, Object>> history
     ) {}
 
     /** 兼容单测直接无身份调用 */
@@ -110,7 +111,8 @@ public class AnnouncementController {
         return updateAnnouncement(null, req);
     }
 
-    /** 管理端在线保存站内公告（无需重新发版） */
+    /** 管理端在线保存站内公告（无需重新发版；事务内先留痕审计，最后更新进程内缓存） */
+    @Transactional
     @PutMapping("/api/admin/announcement")
     public Map<String, Object> updateAnnouncement(@AuthenticationPrincipal UUID adminId,
                                                   @Valid @RequestBody AnnouncementUpdateReq req) {
@@ -134,6 +136,14 @@ public class AnnouncementController {
             throw new IllegalArgumentException("公告内容格式不合法");
         }
 
+        List<Map<String, Object>> oldRows = jdbc.queryForList("""
+                select version, title, subtitle, date_label as "date", footnote,
+                       items_json::text as "itemsJson", history_json::text as "historyJson"
+                  from site_announcement
+                 where id = 1
+                """);
+        Map<String, Object> beforeSnapshot = oldRows.isEmpty() ? null : oldRows.getFirst();
+
         jdbc.update("""
                 insert into site_announcement (id, version, title, subtitle, date_label, footnote, items_json, history_json, updated_at)
                 values (1, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, now())
@@ -156,12 +166,12 @@ public class AnnouncementController {
         updated.put("footnote", footnote);
         updated.put("items", itemsObj);
         updated.put("history", historyObj);
-        cache = new CachedEntry(updated, System.currentTimeMillis());
         if (audit != null) {
             audit.record(adminId, "announcement.update", "announcement", "1",
                     "发布站内公告版本 " + version + "（" + title + "）",
-                    null, Map.of("version", version, "title", title, "itemCount", itemsObj.size()));
+                    beforeSnapshot, Map.of("version", version, "title", title, "itemCount", itemsObj.size()));
         }
+        cache = new CachedEntry(updated, System.currentTimeMillis());
         return updated;
     }
 

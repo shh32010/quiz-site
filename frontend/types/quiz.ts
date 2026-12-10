@@ -153,6 +153,8 @@ export interface FavoriteRow {
   questionId: number
   questionType: number
   stem: string
+  reviewStatus?: string
+  available?: boolean
   kps?: string | null
 }
 

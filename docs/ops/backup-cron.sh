@@ -1,7 +1,7 @@
 #!/bin/bash
-# 本地 PostgreSQL 备份：每日全库原子导出 + 归档目录校验 + 保留 14 天
+# 本地 PostgreSQL 备份：每日全库原子导出 + 归档目录校验 + SHA256 摘要 + 保留 14 天
 # 每周日额外备份题目图片 + 保留 4 周
-set -uo pipefail
+set -euo pipefail
 
 DIR=/opt/quiz-backups
 mkdir -p "$DIR"
@@ -9,6 +9,13 @@ chown postgres:postgres "$DIR" 2>/dev/null || true
 chmod 700 "$DIR" 2>/dev/null || true
 
 LOG=/var/log/quiz-backup.log
+LOCKFILE=/var/lock/quiz-backup.lock
+exec 9>"$LOCKFILE"
+if ! flock -n 9; then
+  echo "[$(date '+%F %T')] 跳过: 已有备份任务正在运行" >> "$LOG"
+  exit 0
+fi
+
 TS=$(date +%Y%m%d-%H%M)
 TMP_DUMP="$DIR/.quiz-$TS.dump.tmp"
 FINAL_DUMP="$DIR/quiz-$TS.dump"
@@ -19,6 +26,8 @@ if sudo -u postgres pg_dump -d quiz -Fc -f "$TMP_DUMP" >> "$LOG" 2>&1 \
    && pg_restore -l "$TMP_DUMP" >/dev/null 2>>"$LOG"; then
   chmod 600 "$TMP_DUMP" 2>/dev/null || true
   mv -f "$TMP_DUMP" "$FINAL_DUMP"
+  sha256sum "$FINAL_DUMP" | awk '{print $1}' > "$FINAL_DUMP.sha256"
+  chmod 600 "$FINAL_DUMP.sha256" 2>/dev/null || true
   echo "[$(date '+%F %T')] 完成: quiz-$TS.dump ($(du -h "$FINAL_DUMP" | cut -f1))" >> "$LOG"
 else
   rm -f "$TMP_DUMP"
@@ -26,7 +35,7 @@ else
   exit 1
 fi
 
-find "$DIR" -name 'quiz-2*.dump' -mtime +14 -delete 2>/dev/null || true
+find "$DIR" \( -name 'quiz-2*.dump' -o -name 'quiz-2*.dump.sha256' \) -mtime +14 -delete 2>/dev/null || true
 find "$DIR" -name '.*.tmp' -mtime +1 -delete 2>/dev/null || true
 
 # 每周日备份题目图片（/opt/quiz-assets，约 42MB），保留 28 天
@@ -38,11 +47,13 @@ if [ "$(date +%u)" = "7" ]; then
      && tar -tzf "$TMP_ASSETS" >/dev/null 2>>"$LOG"; then
     chmod 600 "$TMP_ASSETS" 2>/dev/null || true
     mv -f "$TMP_ASSETS" "$FINAL_ASSETS"
+    sha256sum "$FINAL_ASSETS" | awk '{print $1}' > "$FINAL_ASSETS.sha256"
+    chmod 600 "$FINAL_ASSETS.sha256" 2>/dev/null || true
     echo "[$(date '+%F %T')] 图片备份完成: assets-$TS.tar.gz ($(du -h "$FINAL_ASSETS" | cut -f1))" >> "$LOG"
   else
     rm -f "$TMP_ASSETS"
     echo "[$(date '+%F %T')] 图片备份失败，已清理临时文件" >> "$LOG"
     exit 1
   fi
-  find "$DIR" -name 'assets-*.tar.gz' -mtime +28 -delete 2>/dev/null || true
+  find "$DIR" \( -name 'assets-*.tar.gz' -o -name 'assets-*.tar.gz.sha256' \) -mtime +28 -delete 2>/dev/null || true
 fi

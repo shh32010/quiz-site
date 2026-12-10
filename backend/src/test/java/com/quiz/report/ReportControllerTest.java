@@ -79,5 +79,6 @@ class ReportControllerTest {
         assertThat(kps.getFirst().get("nodeId")).isEqualTo(239);
         assertThat(kps.getFirst().get("sectionId")).isEqualTo(238);
         org.mockito.Mockito.verify(jdbc).queryForMap(contains("at time zone 'Asia/Shanghai'"), eq(uid));
+        org.mockito.Mockito.verify(jdbc).queryForList(contains("from session_question x where x.session_id = s.id"), eq(uid));
     }
 }

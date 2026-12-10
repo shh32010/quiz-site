@@ -79,9 +79,8 @@ public class SecurityConfig {
                 : Arrays.stream(allowedOrigins.split(",")).map(String::trim)
                         .filter(s -> !s.isEmpty()).toList();
         if (patterns.isEmpty()) {
-            // 默认只允许本站已知入口，避免任意 Origin 携带凭证访问
-            patterns = List.of("https://101-37-14-222.sslip.io", "https://*.teacher-wishes.asia",
-                    "http://101.37.14.222", "http://localhost:3000");
+            // 最小兜底白名单：仅允许正式 HTTPS 域名，避免通配符、明文 HTTP 或 IP 备用入口携带凭证访问
+            patterns = List.of("https://quiz.teacher-wishes.asia");
         }
         CorsConfiguration cfg = new CorsConfiguration();
         cfg.setAllowedOriginPatterns(patterns);

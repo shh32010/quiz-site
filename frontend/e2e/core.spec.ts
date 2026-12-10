@@ -448,4 +448,281 @@ test.describe('刷题站核心链路 E2E', () => {
     )
     expect(overflow).toBe(false)
   })
+
+  test('管理后台权限守卫：普通用户访问 /admin 自动重定向至首页', async ({ page }) => {
+    await page.addInitScript((ver) => {
+      localStorage.setItem('quiz_token', 'e2e-normal-user-token')
+      localStorage.setItem('quiz_announcement_daily', ver)
+    }, CURRENT_ANNOUNCEMENT_VERSION)
+
+    await page.route('**/api/announcement', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: 'null' })
+    })
+    await page.route('**/api/auth/me', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: '00000000-0000-0000-0000-000000000009', username: 'normal_stu', role: 'user' }),
+      })
+    })
+
+    await page.goto('/admin')
+    await expect(page).toHaveURL(/\/$/)
+    await expect(page.getByRole('heading', { name: '管理后台工作台' })).toBeHidden()
+  })
+
+  test('管理后台写操作闭环：快修保存、金标锁定、填空分号校验、反馈结单、用户免限与审计回滚', async ({ page }) => {
+    let feedbackLoads = 0
+    const captured = {
+      put354502Body: null as Record<string, unknown> | null,
+      put354503Calls: 0,
+      feedbackResolveBody: null as Record<string, unknown> | null,
+      userRoleBody: null as Record<string, unknown> | null,
+      rollback501Called: false,
+    }
+
+    await page.addInitScript((ver) => {
+      localStorage.setItem('quiz_token', 'e2e-admin-token')
+      localStorage.setItem('quiz_announcement_daily', ver)
+    }, CURRENT_ANNOUNCEMENT_VERSION)
+
+    await page.route('**/api/announcement', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: 'null' })
+    })
+    await page.route('**/api/auth/me', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: '00000000-0000-0000-0000-000000000001', username: 'admin_e2e', role: 'admin' }),
+      })
+    })
+    await page.route('**/api/admin/stats', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          users: 128, usersUnlimited: 5, usersDisabled: 1, usersActiveToday: 19,
+          sessions: 640, answers: 18500, answersToday: 420, wrongPending: 95,
+          feedbackPending: 1, resetPending: 0, activeQuestions: 44323,
+          quarantinedQuestions: 2784, aiCallsToday: 36, aiCacheEntries: 1240,
+        }),
+      })
+    })
+    await page.route('**/api/admin/visits**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          days: 7,
+          summary: { pv: 100, uv: 30, mobilePv: 40 },
+          daily: [{ date: '2026-12-10', day: '12-10', pv: 100, uv: 30 }],
+          learningDaily: [{ date: '2026-12-10', day: '12-10', registrations: 2, answers: 120, aiCalls: 5 }],
+          top: [{ path: '/practice', pv: 60, uv: 20 }],
+          referrers: [{ referrer: '直接访问', pv: 80, uv: 25 }],
+        }),
+      })
+    })
+    await page.route('**/api/admin/feedback**', async (route) => {
+      feedbackLoads += 1
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          total: 1, page: 1, size: 30,
+          rows: [{
+            id: 89, questionId: 354502, type: 'answer',
+            content: '解析需要补充计算步骤', status: 'open', createdAt: '2026-12-10T08:00:00Z',
+            username: 'stu_zhang', stemPreview: '二进制 10000 对应的十进制整数是多少？',
+            questionType: 1, reviewStatus: 'ok', isGolden: false,
+            questionFeedbackCount: 1, openSameQuestionCount: 1,
+          }],
+        }),
+      })
+    })
+    // 具体子路径必须后注册，避免被上面通配路由按 Playwright LIFO 优先级抢先截获
+    await page.route('**/api/admin/feedback/89/resolve', async (route) => {
+      captured.feedbackResolveBody = route.request().postDataJSON() as Record<string, unknown>
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, updated: 1, affected: 1 }) })
+    })
+    await page.route('**/api/admin/questions/354502', async (route) => {
+      if (route.request().method() === 'PUT') {
+        captured.put354502Body = route.request().postDataJSON() as Record<string, unknown>
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, judgeChanged: false, answersCleared: 0, wrongCleared: 0, sessionsRecalculated: 0 }),
+        })
+        return
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          question: {
+            id: 354502, subjectId: 4, chapterId: 40, chapterCode: 'A1', chapterName: '计算机基础知识',
+            questionType: 1, stem: '二进制 10000 对应的十进制整数是多少？',
+            optionJson: JSON.stringify({ A: '8', B: '15', C: '16', D: '32' }),
+            correct: 'C', analysis: '按权展开计算：$2^4 = 16$。',
+            score: 2, blankCount: null, reviewStatus: 'ok', qcGrade: 'ok', isGolden: false, imageUrls: null,
+          },
+          kps: [], aiCaches: [], audits: [],
+          answerStats: { attempts: 50, wrongCount: 6, wrongPct: 12 },
+        }),
+      })
+    })
+    await page.route('**/api/admin/questions/100001', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          question: {
+            id: 100001, subjectId: 4, chapterId: 40, chapterCode: 'A1', chapterName: '计算机基础知识',
+            questionType: 1, stem: '金标基准单选题示例？',
+            optionJson: JSON.stringify({ A: '对', B: '错' }),
+            correct: 'A', analysis: '金标基准解析',
+            score: 2, blankCount: null, reviewStatus: 'ok', qcGrade: 'good', isGolden: true, imageUrls: null,
+          },
+          kps: [], aiCaches: [], audits: [],
+          answerStats: { attempts: 100, wrongCount: 5, wrongPct: 5 },
+        }),
+      })
+    })
+    await page.route('**/api/admin/questions/354503', async (route) => {
+      if (route.request().method() === 'PUT') {
+        captured.put354503Calls += 1
+        await route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ message: '不应触发' }) })
+        return
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          question: {
+            id: 354503, subjectId: 4, chapterId: 40, chapterCode: 'A1', chapterName: '计算机基础知识',
+            questionType: 4, stem: '请写出两个二进制特征：___ 与 ___。',
+            optionJson: null, correct: '甲；乙', analysis: '两个空以中文分号分隔',
+            score: 2, blankCount: 2, reviewStatus: 'ok', qcGrade: 'ok', isGolden: false, imageUrls: null,
+          },
+          kps: [], aiCaches: [], audits: [],
+          answerStats: { attempts: 20, wrongCount: 4, wrongPct: 20 },
+        }),
+      })
+    })
+    await page.route('**/api/admin/questions/rollback/501', async (route) => {
+      captured.rollback501Called = true
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) })
+    })
+    await page.route('**/api/admin/password-resets**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ rows: [] }) })
+    })
+    await page.route('**/api/admin/users**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          total: 1, page: 1, size: 30,
+          rows: [{
+            id: '00000000-0000-0000-0000-000000000002', username: 'stu_zhang',
+            role: 'user', disabled: false, email: 'zhang@example.com', emailVerified: true,
+            createdAt: '2026-11-01T08:00:00Z', lastLoginAt: '2026-12-10T09:00:00Z',
+            lastIp: '127.0.0.1', sessions: 12, answers: 360, todayAnswers: 45, todayAiUsed: 3,
+          }],
+        }),
+      })
+    })
+    // 具体子路径必须后注册，避免被 **/api/admin/users** 抢先截获
+    await page.route('**/api/admin/users/*/role', async (route) => {
+      captured.userRoleBody = route.request().postDataJSON() as Record<string, unknown>
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) })
+    })
+    await page.route('**/api/admin/audit-logs**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          total: 1, page: 1, size: 30,
+          rows: [{
+            id: 501, adminId: '00000000-0000-0000-0000-000000000001', adminUsername: 'admin_e2e',
+            action: 'question.update', targetType: 'question', targetId: '354502',
+            summary: '在线快修题目 #354502（状态=ok，仅文本润色）',
+            beforeJson: '{"correct":"C","analysis":"旧解析文本"}',
+            afterJson: '{"correct":"C","analysis":"新解析文本"}',
+            createdAt: '2026-12-10T09:30:00Z',
+          }],
+        }),
+      })
+    })
+
+    await page.goto('/admin')
+    await expect(page.getByRole('heading', { name: '管理后台工作台' })).toBeVisible()
+
+    // 1. 切换「反馈与巡检」：快修保存非金标题目，触发 PUT 并刷新反馈列表
+    await page.getByRole('tab', { name: /反馈与巡检/ }).click()
+    await expect(page.getByText('解析需要补充计算步骤')).toBeVisible()
+    const loadsBeforeSave = feedbackLoads
+    await page.getByRole('button', { name: '在线快修' }).click()
+    const editorDialog = page.getByRole('dialog', { name: /题目详情与快修/ })
+    await expect(editorDialog).toBeVisible()
+    await editorDialog.getByLabel(/题目解析/).fill('按权展开计算：$2^4 = 16$（已校对）。')
+    await editorDialog.getByRole('button', { name: '保存修改并刷新缓存' }).click()
+    await expect.poll(() => captured.put354502Body).not.toBeNull()
+    expect(captured.put354502Body?.analysis).toBe('按权展开计算：$2^4 = 16$（已校对）。')
+    await expect.poll(() => feedbackLoads).toBeGreaterThan(loadsBeforeSave)
+    await editorDialog.getByRole('button', { name: '关闭' }).click()
+    await expect(editorDialog).toBeHidden()
+
+    // 2. 反馈结单
+    await page.getByPlaceholder('填写回复备注（考生可在「我的 → 我的反馈」中看到）').fill('已核实并补充解析步骤')
+    await page.getByRole('button', { name: '标记已处理' }).click()
+    await expect.poll(() => captured.feedbackResolveBody).not.toBeNull()
+    expect(captured.feedbackResolveBody?.status).toBe('handled')
+
+    // 3. 快捷题号直达金标保护题：只读展示且无保存按钮
+    const quickInput = page.getByPlaceholder('输入题号直达查题/快修…')
+    await quickInput.fill('100001')
+    await page.getByRole('button', { name: '直达题目' }).click()
+    const goldDialog = page.getByRole('dialog', { name: /#100001/ })
+    await expect(goldDialog).toContainText('金标保护题（禁止在线修改）')
+    await expect(goldDialog).toContainText('trg_protect_gold_question')
+    await expect(goldDialog.getByRole('button', { name: '保存修改并刷新缓存' })).toHaveCount(0)
+    await goldDialog.getByRole('button', { name: '关闭' }).click()
+    await expect(goldDialog).toBeHidden()
+
+    // 4. 多空填空分号前端防呆拦截（不允许换行分隔而不发 PUT）
+    await quickInput.fill('354503')
+    await page.getByRole('button', { name: '直达题目' }).click()
+    const blankDialog = page.getByRole('dialog', { name: /#354503/ })
+    await expect(blankDialog).toBeVisible()
+    await blankDialog.locator('div:has(> span:has-text("标准答案")) textarea').fill('甲\n乙')
+    await blankDialog.getByRole('button', { name: '保存修改并刷新缓存' }).click()
+    await expect(blankDialog).toContainText('多空填空题标准答案请使用中文分号 ； 分隔，不要用换行')
+    expect(captured.put354503Calls).toBe(0)
+    await blankDialog.getByRole('button', { name: '关闭' }).click()
+    await expect(blankDialog).toBeHidden()
+
+    // 5. 「用户与工单」：切换为免限角色并确认弹窗
+    await page.getByRole('tab', { name: /用户与工单/ }).click()
+    await page.locator('button:visible', { hasText: '设为免限' }).click()
+    const roleConfirm = page.getByRole('dialog', { name: '修改用户角色' })
+    await expect(roleConfirm).toBeVisible()
+    await roleConfirm.getByRole('button', { name: '确认切换' }).click()
+    await expect.poll(() => captured.userRoleBody).not.toBeNull()
+    expect(captured.userRoleBody?.role).toBe('unlimited')
+
+    // 6. 「操作审计」：展开前后快照并执行回滚
+    await page.getByRole('tab', { name: /操作审计/ }).click()
+    await expect(page.getByText('在线快修题目 #354502')).toBeVisible()
+    await page.getByRole('button', { name: '前后快照' }).click()
+    await expect(page.getByText('旧解析文本')).toBeVisible()
+    await page.getByRole('button', { name: '回滚到此修改前' }).click()
+    const rollbackConfirm = page.getByRole('dialog', { name: '回滚题目修改' })
+    await expect(rollbackConfirm).toBeVisible()
+    await rollbackConfirm.getByRole('button', { name: '确认回滚' }).click()
+    await expect.poll(() => captured.rollback501Called).toBe(true)
+
+    const overflow = await page.evaluate(() =>
+      document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    )
+    expect(overflow).toBe(false)
+  })
 })

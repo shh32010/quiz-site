@@ -22,10 +22,13 @@ const total = ref(0)
 const loading = ref(false)
 const error = ref('')
 const expandedDiff = ref<Record<number, boolean>>({})
+const rollingBackId = ref<number | null>(null)
+let logsSeq = 0
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / size)))
 
 async function loadLogs(targetPage = page.value) {
+  const seq = ++logsSeq
   loading.value = true
   error.value = ''
   try {
@@ -37,13 +40,15 @@ async function loadLogs(targetPage = page.value) {
     })
     if (targetIdQuery.value.trim()) params.set('targetId', targetIdQuery.value.trim())
     const res = await api.get<AdminAuditListResponse>(`/api/admin/audit-logs?${params.toString()}`)
+    if (seq !== logsSeq) return
     rows.value = res.rows ?? []
     total.value = res.total ?? 0
     page.value = res.page ?? targetPage
   } catch (e: unknown) {
+    if (seq !== logsSeq) return
     error.value = e instanceof Error ? e.message : '加载审计日志失败'
   } finally {
-    loading.value = false
+    if (seq === logsSeq) loading.value = false
   }
 }
 
@@ -57,13 +62,15 @@ function prettyJson(raw?: string | null): string {
 }
 
 async function rollbackQuestion(row: AdminAuditLogRow) {
+  if (rollingBackId.value !== null) return
   const ok = await ask({
     title: '回滚题目修改',
-    message: `确定将题目 #${row.targetId} 回滚至审计记录 #${row.id} 修改前的版本吗？`,
+    message: `确定将题目 #${row.targetId} 回滚至审计记录 #${row.id} 修改前的版本吗？若回滚涉及判分字段，将重新清理当前作答记录并重算会话成绩（先前已删除的历史作答无法随回滚恢复）。`,
     confirmText: '确认回滚',
     danger: true,
   })
   if (!ok) return
+  rollingBackId.value = row.id
   try {
     await api.post(`/api/admin/questions/rollback/${row.id}`, {
       reason: `从审计中心回滚记录 #${row.id}`,
@@ -73,6 +80,8 @@ async function rollbackQuestion(row: AdminAuditLogRow) {
     emit('changed')
   } catch (e: unknown) {
     toast.show(e instanceof Error ? e.message : '回滚失败', 'error')
+  } finally {
+    rollingBackId.value = null
   }
 }
 
@@ -148,10 +157,11 @@ onMounted(() => loadLogs(1))
                     @click="expandedDiff[row.id] = !expandedDiff[row.id]">
               {{ expandedDiff[row.id] ? '收起快照' : '前后快照' }}
             </button>
-            <button v-if="row.targetType === 'question' && row.beforeJson" type="button"
-                    class="min-h-8 rounded border border-brand/40 bg-brand-soft/50 px-2.5 font-medium text-brand hover:bg-brand-soft"
+            <button v-if="row.targetType === 'question' && (row.action === 'question.update' || row.action === 'question.rollback') && row.beforeJson"
+                    type="button" :disabled="rollingBackId !== null"
+                    class="min-h-8 rounded border border-brand/40 bg-brand-soft/50 px-2.5 font-medium text-brand hover:bg-brand-soft disabled:opacity-50"
                     @click="rollbackQuestion(row)">
-              回滚到此修改前
+              {{ rollingBackId === row.id ? '回滚中…' : '回滚到此修改前' }}
             </button>
             <span class="text-fg-muted">{{ fmtTime(row.createdAt) }}</span>
           </div>

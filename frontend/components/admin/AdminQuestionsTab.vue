@@ -29,10 +29,12 @@ const error = ref('')
 
 const cacheStatus = ref<AdminCacheStatusResponse | null>(null)
 const evicting = ref('')
+let searchSeq = 0
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / size)))
 
 async function searchQuestions(targetPage = page.value) {
+  const seq = ++searchSeq
   loading.value = true
   error.value = ''
   try {
@@ -46,13 +48,15 @@ async function searchQuestions(targetPage = page.value) {
     if (q.value.trim()) params.set('q', q.value.trim())
     if (qType.value > 0) params.set('type', String(qType.value))
     const res = await api.get<AdminQuestionListResponse>(`/api/admin/questions?${params.toString()}`)
+    if (seq !== searchSeq) return
     rows.value = res.rows ?? []
     total.value = res.total ?? 0
     page.value = res.page ?? targetPage
   } catch (e: unknown) {
+    if (seq !== searchSeq) return
     error.value = e instanceof Error ? e.message : '题库检索失败'
   } finally {
-    loading.value = false
+    if (seq === searchSeq) loading.value = false
   }
 }
 

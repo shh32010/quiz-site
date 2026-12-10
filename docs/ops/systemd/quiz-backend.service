@@ -1,5 +1,9 @@
 # 归档路径：/etc/systemd/system/quiz-backend.service（脱敏模板）
-# 敏感凭据统一从权限 600 的 EnvironmentFile 加载，严禁在单元文件中明文硬编码密码或密钥。
+# 上线前准备：
+#   1. 创建无登录低权系统账号：useradd -r -s /usr/sbin/nologin quizapp
+#   2. 敏感凭据文件收口权限：chown root:quizapp /opt/quiz-site/.dbapp.env /opt/quiz-site/.backend.env && chmod 640 /opt/quiz-site/.dbapp.env /opt/quiz-site/.backend.env
+#   3. 应用目录归属：chown -R quizapp:quizapp /opt/quiz-backend
+#   4. 严禁在单元文件中明文硬编码密码或密钥。
 
 [Unit]
 Description=Quiz Backend (Spring Boot)
@@ -7,7 +11,8 @@ After=network.target postgresql.service redis-server.service
 
 [Service]
 Type=simple
-User=root
+User=quizapp
+Group=quizapp
 WorkingDirectory=/opt/quiz-backend
 EnvironmentFile=/opt/quiz-site/.dbapp.env
 EnvironmentFile=/opt/quiz-site/.backend.env
@@ -16,6 +21,16 @@ Environment=QUIZ_DB_URL=jdbc:postgresql://127.0.0.1:5432/quiz
 ExecStart=/usr/bin/java -Xmx512m -jar /opt/quiz-backend/quiz-backend-0.1.0.jar
 Restart=always
 RestartSec=5
+
+# 最小权限沙箱加固
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadOnlyPaths=/opt/quiz-site /opt/quiz-backend
 
 [Install]
 WantedBy=multi-user.target

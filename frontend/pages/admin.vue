@@ -21,6 +21,7 @@ const activeTab = ref<AdminTabKey>(normalizeAdminTab(route.query.tab))
 const quickQuestionInput = ref('')
 const editorOpen = ref(false)
 const editingQuestionId = ref<number | null>(null)
+const activeTabRef = ref<{ reload?: () => void } | null>(null)
 
 watch(() => route.query.tab, (val) => {
   activeTab.value = normalizeAdminTab(val)
@@ -61,6 +62,11 @@ async function loadStats() {
   } catch (e: unknown) {
     error.value = e instanceof Error ? e.message : '加载概览指标失败'
   }
+}
+
+function onQuestionSaved() {
+  loadStats()
+  activeTabRef.value?.reload?.()
 }
 
 async function initConsole() {
@@ -133,14 +139,14 @@ onMounted(initConsole)
 
     <!-- 当前激活工作区 -->
     <AdminOverviewTab v-if="activeTab === 'overview'" :stats="stats" @switch-tab="switchTab" />
-    <AdminFeedbackTab v-else-if="activeTab === 'feedback'" @open-question="openQuestionEditor" @changed="loadStats" />
-    <AdminQuestionsTab v-else-if="activeTab === 'questions'" @open-question="openQuestionEditor" @changed="loadStats" />
-    <AdminUsersTab v-else-if="activeTab === 'users'" @changed="loadStats" />
+    <AdminFeedbackTab v-else-if="activeTab === 'feedback'" ref="activeTabRef" @open-question="openQuestionEditor" @changed="loadStats" />
+    <AdminQuestionsTab v-else-if="activeTab === 'questions'" ref="activeTabRef" @open-question="openQuestionEditor" @changed="loadStats" />
+    <AdminUsersTab v-else-if="activeTab === 'users'" ref="activeTabRef" @changed="loadStats" />
     <AdminAnnouncementTab v-else-if="activeTab === 'announcement'" @changed="loadStats" />
-    <AdminAuditTab v-else-if="activeTab === 'audit'" @open-question="openQuestionEditor" @changed="loadStats" />
+    <AdminAuditTab v-else-if="activeTab === 'audit'" ref="activeTabRef" @open-question="openQuestionEditor" @changed="loadStats" />
 
     <!-- 全局共用题目详情检视与快修弹窗 -->
-    <AdminQuestionEditorModal v-model="editorOpen" :question-id="editingQuestionId" @saved="loadStats" />
+    <AdminQuestionEditorModal v-model="editorOpen" :question-id="editingQuestionId" @saved="onQuestionSaved" />
   </section>
 
   <p v-else class="py-12 text-center text-sm text-fg-secondary">

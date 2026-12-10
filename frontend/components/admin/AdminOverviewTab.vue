@@ -16,6 +16,13 @@ const visitDays = ref(7)
 const visits = ref<AdminVisitsResponse | null>(null)
 const visitLoading = ref(false)
 const visitError = ref('')
+let visitSeq = 0
+
+function shouldShowDayLabel(idx: number, totalLen: number): boolean {
+  if (totalLen <= 14 || idx === 0 || idx === totalLen - 1) return true
+  const step = totalLen <= 35 ? 3 : 7
+  return idx % step === 0
+}
 
 const maxDailyPv = computed(() =>
   Math.max(1, ...(visits.value?.daily ?? []).map(d => Number(d.pv) || 0)))
@@ -39,14 +46,18 @@ const metricCards = computed(() => {
 })
 
 async function loadVisits() {
+  const seq = ++visitSeq
   visitLoading.value = true
   visitError.value = ''
   try {
-    visits.value = await api.get<AdminVisitsResponse>(`/api/admin/visits?days=${visitDays.value}`)
+    const res = await api.get<AdminVisitsResponse>(`/api/admin/visits?days=${visitDays.value}`)
+    if (seq !== visitSeq) return
+    visits.value = res
   } catch (e: unknown) {
+    if (seq !== visitSeq) return
     visitError.value = e instanceof Error ? e.message : '加载趋势失败'
   } finally {
-    visitLoading.value = false
+    if (seq === visitSeq) visitLoading.value = false
   }
 }
 
@@ -143,13 +154,15 @@ onMounted(loadVisits)
             <p class="text-xs font-medium text-fg-secondary">每日访问 PV / UV</p>
             <div class="mt-2 overflow-x-auto">
               <div class="flex h-32 min-w-[460px] items-end gap-1">
-                <div v-for="d in visits.daily" :key="d.day" class="flex h-full min-w-0 flex-1 flex-col items-center gap-1">
+                <div v-for="(d, idx) in visits.daily" :key="d.day" class="flex h-full min-w-0 flex-1 flex-col items-center gap-1">
                   <div class="flex w-full flex-1 items-end">
                     <div class="w-full rounded-t bg-brand/75 transition-all"
                          :style="{ height: `${Number(d.pv) ? Math.max(3, Math.round(Number(d.pv) / maxDailyPv * 100)) : 0}%` }"
                          :title="`${d.date || d.day}：PV ${d.pv} / UV ${d.uv}`" />
                   </div>
-                  <span class="text-[10px] tabular-nums text-fg-muted">{{ d.day }}</span>
+                  <span class="h-3.5 whitespace-nowrap text-[10px] tabular-nums text-fg-muted">
+                    {{ shouldShowDayLabel(idx, visits.daily.length) ? d.day : '' }}
+                  </span>
                 </div>
               </div>
             </div>
@@ -160,13 +173,15 @@ onMounted(loadVisits)
             <p class="text-xs font-medium text-fg-secondary">每日有效作答 / 新增注册 / AI 调用</p>
             <div class="mt-2 overflow-x-auto">
               <div class="flex h-32 min-w-[460px] items-end gap-1">
-                <div v-for="l in visits.learningDaily ?? []" :key="l.day" class="flex h-full min-w-0 flex-1 flex-col items-center gap-1">
+                <div v-for="(l, idx) in visits.learningDaily ?? []" :key="l.day" class="flex h-full min-w-0 flex-1 flex-col items-center gap-1">
                   <div class="flex w-full flex-1 items-end">
                     <div class="w-full rounded-t bg-emerald-500/75 transition-all"
                          :style="{ height: `${Number(l.answers) ? Math.max(3, Math.round(Number(l.answers) / maxDailyAnswers * 100)) : 0}%` }"
                          :title="`${l.date || l.day}：作答 ${l.answers} 题 · 注册 ${l.registrations} 人 · AI ${l.aiCalls} 次`" />
                   </div>
-                  <span class="text-[10px] tabular-nums text-fg-muted">{{ l.day }}</span>
+                  <span class="h-3.5 whitespace-nowrap text-[10px] tabular-nums text-fg-muted">
+                    {{ shouldShowDayLabel(idx, (visits.learningDaily ?? []).length) ? l.day : '' }}
+                  </span>
                 </div>
               </div>
             </div>

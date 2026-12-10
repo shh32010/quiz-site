@@ -29,7 +29,8 @@ public class QuestionController {
                                       @RequestParam(required = false) Integer kp,
                                       @RequestParam(defaultValue = "1") int page,
                                       @RequestParam(defaultValue = "20") int size) {
-        return questionService.search(q, kp, Math.max(page, 1), Math.min(Math.max(size, 1), 100));
+        int safePage = Math.min(Math.max(page, 1), 100_000);
+        return questionService.search(q, kp, safePage, Math.min(Math.max(size, 1), 100));
     }
 
     @GetMapping
@@ -42,7 +43,8 @@ public class QuestionController {
                                     @RequestParam(defaultValue = "1") int page,
                                     @RequestParam(defaultValue = "50") int size) {
         int safeSize = Math.min(Math.max(size, 1), 200);
-        return questionService.page(chapter, course, paper, kp, id, type, Math.max(page, 1), safeSize);
+        int safePage = Math.min(Math.max(page, 1), 100_000);
+        return questionService.page(chapter, course, paper, kp, id, type, safePage, safeSize);
     }
 
     /** 一道题关联的知识点：GET /api/questions/123/knowledge */

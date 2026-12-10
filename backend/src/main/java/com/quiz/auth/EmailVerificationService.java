@@ -176,6 +176,7 @@ public class EmailVerificationService {
                 update email_verification_token
                    set used_at = now()
                  where token_hash = ? and used_at is null and expires_at > now()
+                   and exists (select 1 from profiles p where p.id = email_verification_token.profile_id and not coalesce(p.disabled, false))
                 returning profile_id, email
                 """, sha256(rawToken.trim()));
         if (rows.isEmpty()) {
@@ -198,7 +199,7 @@ public class EmailVerificationService {
             int updated = jdbc.update("""
                     update profiles
                        set email = ?, email_verified = true, pending_email = null
-                     where id = ? and (
+                     where id = ? and not coalesce(disabled, false) and (
                        lower(pending_email) = lower(?)
                        or (pending_email is null and lower(email) = lower(?) and not email_verified)
                      )

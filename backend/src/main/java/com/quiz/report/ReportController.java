@@ -84,12 +84,13 @@ public class ReportController {
                 """, uid);
 
         List<Map<String, Object>> recent = jdbc.queryForList("""
-                select id, mode, target_id as "targetId", started_at as "startedAt",
-                       finished_at as "finishedAt", score, total_score as "totalScore",
-                       correct_count as "correctCount", question_count as "questionCount"
-                  from practice_session
-                 where user_id = ? and deleted_at is null
-                 order by started_at desc
+                select s.id, s.mode, s.target_id as "targetId", s.started_at as "startedAt",
+                       s.finished_at as "finishedAt", s.score, s.total_score as "totalScore",
+                       s.correct_count as "correctCount",
+                       (select count(*) from session_question x where x.session_id = s.id) as "questionCount"
+                  from practice_session s
+                 where s.user_id = ? and s.deleted_at is null
+                 order by s.started_at desc
                  limit 10
                 """, uid);
 

@@ -132,20 +132,23 @@ public class AdminFeedbackController {
         }
         Object questionId = found.getFirst().get("question_id");
 
-        int updated;
+        List<Long> affectedIds;
         if (batchSame && questionId != null) {
-            updated = jdbc.update("""
+            affectedIds = jdbc.queryForList("""
                     update feedback
                        set status = ?, admin_note = ?, handled_at = now()
                      where (id = ? or (question_id = ? and status = 'open'))
-                    """, targetStatus, note, id, questionId);
+                    returning id
+                    """, Long.class, targetStatus, note, id, questionId);
         } else {
-            updated = jdbc.update("""
+            affectedIds = jdbc.queryForList("""
                     update feedback
                        set status = ?, admin_note = ?, handled_at = now()
                      where id = ?
-                    """, targetStatus, note, id);
+                    returning id
+                    """, Long.class, targetStatus, note, id);
         }
+        int updated = affectedIds.size();
 
         audit.record(adminId,
                 "rejected".equals(targetStatus) ? "feedback.reject" : "feedback.resolve",
@@ -155,12 +158,12 @@ public class AdminFeedbackController {
                         + ("rejected".equals(targetStatus) ? "驳回" : "处理")
                         + "反馈 #" + id + (questionId != null ? "（题 #" + questionId + "，共 " + updated + " 条）" : ""),
                 found.getFirst(),
-                Map.of("status", targetStatus, "note", note == null ? "" : note, "updated", updated));
+                Map.of("status", targetStatus, "note", note == null ? "" : note, "updated", updated, "affectedIds", affectedIds));
 
         return Map.of("updated", updated, "status", targetStatus);
     }
 
-    /** 高错率异常题巡检榜（将原 weekly_patrol.sql 可视化） */
+    /** 高错率异常题巡检榜（先按题号聚合再关联题库详情，排除已删除与已隔离题目） */
     @GetMapping("/patrol/high-wrong")
     public Map<String, Object> highWrongPatrol(@RequestParam(defaultValue = "30") int days,
                                                @RequestParam(defaultValue = "10") int minAttempts,
@@ -170,26 +173,34 @@ public class AdminFeedbackController {
         int minPct = Math.min(Math.max(minWrongPct, 50), 100);
 
         List<Map<String, Object>> rows = jdbc.queryForList("""
-                select a.question_id as "questionId",
+                with agg as (
+                  select a.question_id,
+                         count(*) as attempts,
+                         count(*) filter (where not a.is_correct) as wrong_count,
+                         max(a.answered_at) as last_answer_at
+                    from practice_answer a
+                   where a.answered_at >= now() - (?::int * interval '1 day')
+                     and a.deleted_at is null
+                   group by a.question_id
+                  having count(*) >= ?
+                     and (100.0 * count(*) filter (where not a.is_correct) / count(*)) >= ?
+                )
+                select agg.question_id as "questionId",
                        q.question_type as "questionType",
                        left(q.stem, 100) as "stemPreview",
                        q.review_status as "reviewStatus",
                        q.qc_grade as "qcGrade",
                        q.is_golden as "isGolden",
-                       count(*) as "attempts",
-                       count(*) filter (where not a.is_correct) as "wrongCount",
-                       round(100.0 * count(*) filter (where not a.is_correct) / count(*), 1) as "wrongPct",
-                       max(a.answered_at) as "lastAnswerAt",
-                       (select count(*) from feedback f where f.question_id = a.question_id and f.status = 'open') as "openFeedbackCount"
-                  from practice_answer a
-                  join t_question q on q.id = a.question_id
-                 where a.answered_at >= now() - (?::int * interval '1 day')
-                   and a.deleted_at is null
-                   and not q.deleted
-                 group by a.question_id, q.question_type, q.stem, q.review_status, q.qc_grade, q.is_golden
-                having count(*) >= ?
-                   and (100.0 * count(*) filter (where not a.is_correct) / count(*)) >= ?
-                 order by "wrongPct" desc, "attempts" desc
+                       agg.attempts,
+                       agg.wrong_count as "wrongCount",
+                       round(100.0 * agg.wrong_count / agg.attempts, 1) as "wrongPct",
+                       agg.last_answer_at as "lastAnswerAt",
+                       (select count(*) from feedback f where f.question_id = agg.question_id and f.status = 'open') as "openFeedbackCount"
+                  from agg
+                  join t_question q on q.id = agg.question_id
+                 where not q.deleted
+                   and q.review_status = 'ok'
+                 order by "wrongPct" desc, agg.attempts desc
                  limit 100
                 """, d, minAtt, minPct);
 

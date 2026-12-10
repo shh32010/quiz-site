@@ -250,4 +250,24 @@ class KnowledgeServiceTest {
         assertThat(cacheable.key()).isEqualTo("#id");
         assertThat(cacheable.unless()).contains("entries");
     }
+
+    @Test
+    void searchClampsOversizedPageToPreventOffsetOverflow() {
+        ChapterRepository chapterRepo = mock(ChapterRepository.class);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+
+        when(jdbc.queryForObject(contains("from kb_entry e"), eq(Integer.class), any(Object[].class)))
+                .thenReturn(0);
+        when(jdbc.queryForList(contains("from kb_entry e"), any(Object[].class)))
+                .thenReturn(List.of());
+
+        KnowledgeService service = new KnowledgeService(chapterRepo, jdbc, new ObjectMapper());
+        Map<String, Object> res = service.search("main", 50_000_000, 100);
+
+        assertThat(res.get("page")).isEqualTo(100_000);
+        verify(jdbc).queryForList(contains("limit ? offset ?"),
+                eq("main"), eq("%main%"), eq("%main%"), eq("%main%"),
+                eq("main"), eq("main"), eq("%main%"), eq("%main%"),
+                eq("main"), eq("main"), eq(100), eq((100_000 - 1) * 100));
+    }
 }

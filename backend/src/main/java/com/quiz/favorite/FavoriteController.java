@@ -38,6 +38,8 @@ public class FavoriteController {
         List<Map<String, Object>> rows = jdbc.queryForList("""
                 select f.question_id as "questionId", f.created_at as "createdAt",
                        q.question_type as "questionType", q.stem,
+                       q.review_status as "reviewStatus",
+                       (q.review_status = 'ok') as "available",
                        coalesce(c.code || ' ', '') || c.name as "kps"
                   from favorite_question f
                   join t_question q on q.id = f.question_id

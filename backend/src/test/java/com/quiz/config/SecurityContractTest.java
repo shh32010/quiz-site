@@ -126,7 +126,7 @@ class SecurityContractTest {
             return Map.of("id", id, "ok", true);
         }
 
-        @GetMapping("/api/auth/email/verify")
+        @PostMapping("/api/auth/email/verify")
         Map<String, Object> verifyEmailProbe() {
             return Map.of("verified", true);
         }
@@ -191,7 +191,7 @@ class SecurityContractTest {
         mvc.perform(get("/api/knowledge/tree")).andExpect(status().isOk());
 
         // 公开邮件验证链接不要求登录态
-        mvc.perform(get("/api/auth/email/verify")).andExpect(status().isOk());
+        mvc.perform(post("/api/auth/email/verify")).andExpect(status().isOk());
 
         // 携带失效旧 Token 浏览公开只读接口仍应正常返回 200，避免前端公开页陷入 401 循环
         mvc.perform(get("/api/chapters/tree").header("Authorization", "Bearer " + staleToken))
@@ -316,6 +316,21 @@ class SecurityContractTest {
 
         mvc.perform(options("/api/practice/history")
                         .header("Origin", "https://evil.example.com")
+                        .header("Access-Control-Request-Method", "GET"))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(options("/api/practice/history")
+                        .header("Origin", "http://101.37.14.222")
+                        .header("Access-Control-Request-Method", "GET"))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(options("/api/practice/history")
+                        .header("Origin", "https://101-37-14-222.sslip.io")
+                        .header("Access-Control-Request-Method", "GET"))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(options("/api/practice/history")
+                        .header("Origin", "https://sub.teacher-wishes.asia")
                         .header("Access-Control-Request-Method", "GET"))
                 .andExpect(status().isForbidden());
     }

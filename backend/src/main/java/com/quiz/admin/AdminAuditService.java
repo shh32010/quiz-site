@@ -38,7 +38,7 @@ public class AdminAuditService {
                        @Nullable Object before,
                        @Nullable Object after) {
         if (adminId == null) {
-            return;
+            throw new IllegalStateException("缺少管理员身份，拒绝无审计留痕写入");
         }
         String beforeJson = toJsonOrNull(before);
         String afterJson = toJsonOrNull(after);
@@ -61,7 +61,7 @@ public class AdminAuditService {
             return mapper.writeValueAsString(obj);
         } catch (JsonProcessingException e) {
             log.warn("序列化审计快照失败: {}", e.getMessage());
-            return null;
+            throw new IllegalStateException("序列化审计快照失败", e);
         }
     }
 }

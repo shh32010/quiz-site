@@ -122,7 +122,7 @@ class PracticeServiceTest {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
         UUID uid = UUID.randomUUID();
 
-        when(jdbc.queryForList(contains("q.chapter_id = ? or q.id in (select x.question_id from t_question_kp"),
+        when(jdbc.queryForList(contains("not kp.deleted"),
                 eq(Integer.class), eq(239), eq(239), eq(20)))
                 .thenReturn(List.of(101, 102));
         when(jdbc.queryForObject(startsWith("insert into practice_session"), eq(Long.class), eq(uid), eq("kp"), eq(239)))

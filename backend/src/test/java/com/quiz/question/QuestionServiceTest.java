@@ -68,5 +68,6 @@ class QuestionServiceTest {
         assertThat(sql).contains("case when c.level = 3 then c.parent_id when c.level = 2 then c.id end as \"sectionId\"");
         assertThat(sql).contains("case when c.level = 3 then c.id end as \"nodeId\"");
         assertThat(sql).contains("q.cat_l1 as \"courseCode\"");
+        assertThat(sql).contains("where q.id = ? and not q.deleted");
     }
 }

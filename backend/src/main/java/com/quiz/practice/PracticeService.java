@@ -113,9 +113,9 @@ public class PracticeService {
                 } else {
                     sql = """
                             with recursive sub as (
-                              select id from t_chapter where id = ?
+                              select id from t_chapter where id = ? and not deleted
                               union all
-                              select c.id from t_chapter c join sub s on c.parent_id = s.id
+                              select c.id from t_chapter c join sub s on c.parent_id = s.id where not c.deleted
                             )
                             select q.id from t_question q join sub on sub.id = q.chapter_id
                              where not q.deleted and q.review_status = 'ok'
@@ -145,7 +145,12 @@ public class PracticeService {
             case "kp" -> jdbc.queryForList("""
                     select q.id from t_question q
                      where not q.deleted and q.review_status = 'ok'
-                       and (q.chapter_id = ? or q.id in (select x.question_id from t_question_kp x where x.kp_id = ?))
+                       and (q.chapter_id = ? or q.id in (
+                         select x.question_id
+                           from t_question_kp x
+                           join t_knowledge_point kp on kp.id = x.kp_id
+                          where x.kp_id = ? and not kp.deleted
+                       ))
                      order by q.id limit ?
                     """, Integer.class, targetId, targetId, limit);
             // 单题练习：从章节题目列表点进来

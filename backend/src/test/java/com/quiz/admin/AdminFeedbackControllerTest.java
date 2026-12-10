@@ -27,9 +27,9 @@ class AdminFeedbackControllerTest {
 
         when(jdbc.queryForList(contains("select id, question_id, status from feedback where id = ?"), eq(77L)))
                 .thenReturn(List.of(Map.of("id", 77L, "question_id", 354502, "status", "open")));
-        when(jdbc.update(contains("where (id = ? or (question_id = ? and status = 'open'))"),
-                eq("handled"), eq("已统一修正该题解析"), eq(77L), eq(354502)))
-                .thenReturn(4);
+        when(jdbc.queryForList(contains("where (id = ? or (question_id = ? and status = 'open'))"),
+                eq(Long.class), eq("handled"), eq("已统一修正该题解析"), eq(77L), eq(354502)))
+                .thenReturn(List.of(77L, 78L, 80L, 82L));
 
         AdminFeedbackController controller = new AdminFeedbackController(jdbc, audit);
         Map<String, Object> res = controller.resolve(adminId, 77L,
@@ -37,7 +37,7 @@ class AdminFeedbackControllerTest {
 
         assertThat(res.get("updated")).isEqualTo(4);
         verify(jdbc).update(contains("insert into admin_audit_log"),
-                eq(adminId), eq("feedback.resolve"), eq("feedback"), eq("77"), anyString(), any(), any());
+                eq(adminId), eq("feedback.resolve"), eq("feedback"), eq("77"), anyString(), any(), contains("\"affectedIds\":[77,78,80,82]"));
     }
 
     @Test
@@ -54,6 +54,9 @@ class AdminFeedbackControllerTest {
         String sql = sqlCaptor.getValue();
         assertThat(sql).contains("a.deleted_at is null");
         assertThat(sql).contains("not q.deleted");
+        assertThat(sql).contains("q.review_status = 'ok'");
+        assertThat(sql).contains("group by a.question_id");
+        assertThat(sql).doesNotContain("group by a.question_id, q.question_type, q.stem");
     }
 
     @Test

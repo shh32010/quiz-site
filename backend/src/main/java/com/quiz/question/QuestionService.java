@@ -102,9 +102,9 @@ public class QuestionService {
             where += """
                      and chapter_id in (
                        with recursive sub as (
-                         select id from t_chapter where id = ?
+                         select id from t_chapter where id = ? and not deleted
                          union all
-                         select c.id from t_chapter c join sub s on c.parent_id = s.id
+                         select c.id from t_chapter c join sub s on c.parent_id = s.id where not c.deleted
                        ) select id from sub)
                     """;
             args.add(chapterId);
@@ -183,8 +183,8 @@ public class QuestionService {
                        c.name as "nodeName"
                   from t_question q
                   join t_chapter c on c.id = q.chapter_id and not c.deleted
-                  left join t_chapter p on p.id = c.parent_id
-                 where q.id = ?
+                  left join t_chapter p on p.id = c.parent_id and not p.deleted
+                 where q.id = ? and not q.deleted
                 """, questionId);
     }
 }

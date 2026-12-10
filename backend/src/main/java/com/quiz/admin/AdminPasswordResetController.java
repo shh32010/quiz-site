@@ -92,12 +92,13 @@ public class AdminPasswordResetController {
                        set status = 'handled', admin_note = '已按用户名直接重置并发放临时密码', handled_at = now()
                      where lower(username) = lower(?) and status = 'open'
                     """, username);
-            return resetFor(adminId, username, temp, hashedTemp);
+            Map<String, Object> out = resetFor(adminId, username, temp, hashedTemp);
+            if (audit != null) {
+                audit.record(adminId, "pwd.reset", "user", String.valueOf(out.get("username")),
+                        "按用户名重置「" + out.get("username") + "」密码并生成一次性临时密码", null, null);
+            }
+            return out;
         });
-        if (audit != null && res != null) {
-            audit.record(adminId, "pwd.reset", "user", String.valueOf(res.get("username")),
-                    "按用户名重置「" + res.get("username") + "」密码并生成一次性临时密码", null, null);
-        }
         return res;
     }
 
@@ -107,7 +108,7 @@ public class AdminPasswordResetController {
         String temp = tempPassword();
         String hashedTemp = encoder.encode(temp);
         try {
-            Map<String, Object> res = tx.execute(status -> {
+            return tx.execute(status -> {
                 List<Map<String, Object>> claimed = jdbc.queryForList("""
                         update password_reset_request
                            set status = 'handled', admin_note = '已重置并发放临时密码', handled_at = now()
@@ -118,19 +119,27 @@ public class AdminPasswordResetController {
                     throw new IllegalArgumentException("申请不存在或已处理");
                 }
                 String username = String.valueOf(claimed.getFirst().get("username"));
-                return resetFor(adminId, username, temp, hashedTemp);
+                Map<String, Object> out = resetFor(adminId, username, temp, hashedTemp);
+                if (audit != null) {
+                    audit.record(adminId, "pwd.reset", "reset_request", String.valueOf(id),
+                            "处理找回密码工单 #" + id + "（用户：" + out.get("username") + "）", null, null);
+                }
+                return out;
             });
-            if (audit != null && res != null) {
-                audit.record(adminId, "pwd.reset", "reset_request", String.valueOf(id),
-                        "处理找回密码工单 #" + id + "（用户：" + res.get("username") + "）", null, null);
-            }
-            return res;
         } catch (InvalidResetTargetException e) {
-            jdbc.update("""
-                    update password_reset_request
-                       set status = 'rejected', admin_note = ?, handled_at = now()
-                     where id = ? and status = 'open'
-                    """, e.getMessage(), id);
+            tx.execute(status -> {
+                int updated = jdbc.update("""
+                        update password_reset_request
+                           set status = 'rejected', admin_note = ?, handled_at = now()
+                         where id = ? and status = 'open'
+                        """, e.getMessage(), id);
+                if (audit != null && updated > 0) {
+                    audit.record(adminId, "pwd.reject", "reset_request", String.valueOf(id),
+                            "系统自动驳回无效找回工单 #" + id + "：" + e.getMessage(),
+                            null, Map.of("status", "rejected", "reason", e.getMessage()));
+                }
+                return null;
+            });
             throw e;
         }
     }
@@ -146,22 +155,24 @@ public class AdminPasswordResetController {
         if (note.length() > 300) {
             throw new IllegalArgumentException("驳回原因不能超过 300 字");
         }
-        List<Map<String, Object>> rows = jdbc.queryForList("""
-                update password_reset_request
-                   set status = 'rejected', admin_note = ?, handled_at = now()
-                 where id = ? and status = 'open'
-                returning username
-                """, note, id);
-        if (rows.isEmpty()) {
-            throw new IllegalArgumentException("申请不存在或已处理");
-        }
-        String username = String.valueOf(rows.getFirst().get("username"));
-        if (audit != null) {
-            audit.record(adminId, "pwd.reject", "reset_request", String.valueOf(id),
-                    "驳回找回密码工单 #" + id + "（账号：" + username + "）：" + note,
-                    null, Map.of("status", "rejected", "note", note));
-        }
-        return Map.of("ok", true, "id", id, "status", "rejected");
+        return tx.execute(status -> {
+            List<Map<String, Object>> rows = jdbc.queryForList("""
+                    update password_reset_request
+                       set status = 'rejected', admin_note = ?, handled_at = now()
+                     where id = ? and status = 'open'
+                    returning username
+                    """, note, id);
+            if (rows.isEmpty()) {
+                throw new IllegalArgumentException("申请不存在或已处理");
+            }
+            String username = String.valueOf(rows.getFirst().get("username"));
+            if (audit != null) {
+                audit.record(adminId, "pwd.reject", "reset_request", String.valueOf(id),
+                        "驳回找回密码工单 #" + id + "（账号：" + username + "）：" + note,
+                        null, Map.of("status", "rejected", "note", note));
+            }
+            return Map.of("ok", true, "id", id, "status", "rejected");
+        });
     }
 
     private Map<String, Object> resetFor(UUID adminId, String username, String temp, String hashedTemp) {

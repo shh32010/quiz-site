@@ -148,6 +148,66 @@ export function sameOptionContent(a?: string | null, b?: string | null): boolean
 }
 
 /**
+ * 解析保存时提交的 optionJson：
+ * - 单选/多选题：语义未变时保留原字符串，避免键序差异误触发历史作答重算；
+ * - 从单选/多选题切换为非选择题（如填空/综合）：清空旧选项（返回 null），禁止残留 A/B/C/D；
+ * - 原本即为非选择题（如判断题）：原样保留库中选项。
+ */
+export function resolveDraftOptionJson(
+  originalType: number | null | undefined,
+  currentType: number,
+  originalOptionJson: string | null | undefined,
+  serializedChoiceOptions: string,
+): string | null {
+  const original = originalOptionJson ?? null
+  if (currentType === 1 || currentType === 2) {
+    return sameOptionContent(original, serializedChoiceOptions)
+      ? original
+      : (serializedChoiceOptions || null)
+  }
+  if (originalType === 1 || originalType === 2) {
+    return null
+  }
+  return original
+}
+
+export interface AdminQuestionDraftCheckInput {
+  stem: string
+  correct: string
+  questionType: number
+  score: unknown
+  blankCount: unknown
+  optionJson: string | null
+}
+
+/** 校验管理后台题目快修表单，返回空串表示通过，否则返回中文错误提示 */
+export function validateAdminQuestionDraft(draft: AdminQuestionDraftCheckInput): string {
+  if (!draft.stem.trim()) return '题干不能为空'
+  if (!draft.correct.trim()) return '标准答案不能为空'
+  const scoreNum = typeof draft.score === 'number' ? draft.score : Number(String(draft.score ?? '').trim())
+  if (String(draft.score ?? '').trim() === '' || !Number.isInteger(scoreNum) || scoreNum < 1 || scoreNum > 50) {
+    return '分值必须为 1~50 的整数'
+  }
+  if ((draft.questionType === 1 || draft.questionType === 2) && !draft.optionJson) {
+    return '单选/多选题至少需要填写有效选项'
+  }
+  if (draft.questionType === 4) {
+    const rawBlank = String(draft.blankCount ?? '').trim()
+    let parsedBlank = 0
+    if (rawBlank !== '') {
+      parsedBlank = Number(rawBlank)
+      if (!Number.isInteger(parsedBlank) || parsedBlank < 1 || parsedBlank > 20) {
+        return '填空空数必须为 1~20 的整数'
+      }
+    }
+    if (parsedBlank > 1 && /[\r\n]/.test(draft.correct) && !draft.correct.includes('；')) {
+      return '多空填空题标准答案请使用中文分号 ； 分隔，不要用换行'
+    }
+  }
+  return ''
+}
+
+/**
  * 与数据库 admin_update_question 口径完全一致的判分实质变更检测：
  * 仅修改题干错字或润色解析返回 false；修改答案/选项/题型/空数/分值、转入隔离池或勾选强制重置时返回 true。
  */

@@ -37,10 +37,14 @@ const noteMap = ref<Record<number, string>>({})
 const batchSameMap = ref<Record<number, boolean>>({})
 const expandedQuestionMap = ref<Record<number, AdminQuestionDetailResponse | null>>({})
 const expandingId = ref<number | null>(null)
+const resolvingId = ref<number | null>(null)
+let fbSeq = 0
+let patrolSeq = 0
 
 const fbTotalPages = computed(() => Math.max(1, Math.ceil(fbTotal.value / fbSize)))
 
 async function loadFeedback(targetPage = fbPage.value) {
+  const seq = ++fbSeq
   fbLoading.value = true
   fbError.value = ''
   try {
@@ -52,6 +56,7 @@ async function loadFeedback(targetPage = fbPage.value) {
     })
     if (fbQuery.value.trim()) params.set('q', fbQuery.value.trim())
     const res = await api.get<AdminFeedbackListResponse>(`/api/admin/feedback?${params.toString()}`)
+    if (seq !== fbSeq) return
     fbRows.value = res.rows ?? []
     fbTotal.value = res.total ?? 0
     fbPage.value = res.page ?? targetPage
@@ -61,9 +66,10 @@ async function loadFeedback(targetPage = fbPage.value) {
       }
     }
   } catch (e: unknown) {
+    if (seq !== fbSeq) return
     fbError.value = e instanceof Error ? e.message : '加载反馈失败'
   } finally {
-    fbLoading.value = false
+    if (seq === fbSeq) fbLoading.value = false
   }
 }
 
@@ -85,6 +91,8 @@ async function toggleInlineQuestion(row: AdminFeedbackRow) {
 }
 
 async function resolveFeedback(row: AdminFeedbackRow, status: 'handled' | 'rejected') {
+  if (resolvingId.value !== null) return
+  resolvingId.value = row.id
   try {
     const res = await api.post<{ updated: number }>(`/api/admin/feedback/${row.id}/resolve`, {
       note: noteMap.value[row.id] ?? '',
@@ -99,6 +107,8 @@ async function resolveFeedback(row: AdminFeedbackRow, status: 'handled' | 'rejec
     emit('changed')
   } catch (e: unknown) {
     toast.show(e instanceof Error ? e.message : '操作失败', 'error')
+  } finally {
+    resolvingId.value = null
   }
 }
 
@@ -111,17 +121,20 @@ const patrolLoading = ref(false)
 const patrolError = ref('')
 
 async function loadPatrol() {
+  const seq = ++patrolSeq
   patrolLoading.value = true
   patrolError.value = ''
   try {
     const res = await api.get<AdminPatrolResponse>(
       `/api/admin/patrol/high-wrong?days=${patrolDays.value}&minAttempts=${patrolMinAttempts.value}&minWrongPct=${patrolMinPct.value}`,
     )
+    if (seq !== patrolSeq) return
     patrolRows.value = res.rows ?? []
   } catch (e: unknown) {
+    if (seq !== patrolSeq) return
     patrolError.value = e instanceof Error ? e.message : '加载巡检数据失败'
   } finally {
-    patrolLoading.value = false
+    if (seq === patrolSeq) patrolLoading.value = false
   }
 }
 
@@ -291,13 +304,13 @@ onMounted(() => loadFeedback(1))
               <input v-model="noteMap[f.id]" maxlength="500"
                      placeholder="填写回复备注（考生可在「我的 → 我的反馈」中看到）"
                      class="min-h-10 min-w-0 flex-1 rounded-lg border border-line-strong bg-surface-card px-3 text-xs text-fg-primary outline-none focus:border-brand" />
-              <button type="button"
-                      class="min-h-10 rounded-lg bg-brand px-3.5 text-xs font-medium text-white hover:bg-brand-hover"
+              <button type="button" :disabled="resolvingId === f.id"
+                      class="min-h-10 rounded-lg bg-brand px-3.5 text-xs font-medium text-white hover:bg-brand-hover disabled:opacity-50"
                       @click="resolveFeedback(f, 'handled')">
-                标记已处理
+                {{ resolvingId === f.id ? '提交中…' : '标记已处理' }}
               </button>
-              <button type="button"
-                      class="min-h-10 rounded-lg border border-line-strong bg-surface-card px-3 text-xs text-fg-secondary hover:border-danger-fg hover:text-danger-fg"
+              <button type="button" :disabled="resolvingId === f.id"
+                      class="min-h-10 rounded-lg border border-line-strong bg-surface-card px-3 text-xs text-fg-secondary hover:border-danger-fg hover:text-danger-fg disabled:opacity-50"
                       @click="resolveFeedback(f, 'rejected')">
                 驳回
               </button>

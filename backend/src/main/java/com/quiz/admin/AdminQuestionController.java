@@ -9,11 +9,14 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.lang.Nullable;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.ArrayList;
@@ -30,6 +33,8 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/admin")
 public class AdminQuestionController {
+
+    private static final Logger log = LoggerFactory.getLogger(AdminQuestionController.class);
 
     public static final List<String> BUSINESS_CACHES = List.of(
             "chapterTree",
@@ -300,6 +305,7 @@ public class AdminQuestionController {
     }
 
     /** 单独清除某道题目的持久化 AI 解析缓存 */
+    @Transactional
     @DeleteMapping("/questions/{id}/ai-cache")
     public Map<String, Object> clearQuestionAiCache(@AuthenticationPrincipal UUID adminId, @PathVariable int id) {
         int removed = jdbc.update("delete from ai_explain_cache where question_id = ?", id);
@@ -357,13 +363,21 @@ public class AdminQuestionController {
 
     private void clearAllBusinessCaches() {
         for (String name : BUSINESS_CACHES) {
-            Cache cache = cacheManager.getCache(name);
-            if (cache != null) {
-                cache.clear();
+            try {
+                Cache cache = cacheManager.getCache(name);
+                if (cache != null) {
+                    cache.clear();
+                }
+            } catch (Exception e) {
+                log.warn("定向刷新缓存命名空间 {} 失败，已忽略（将在 TTL 后自然过期）: {}", name, e.getMessage());
             }
         }
         if (announcementController != null) {
-            announcementController.clearMemoryCache();
+            try {
+                announcementController.clearMemoryCache();
+            } catch (Exception e) {
+                log.warn("刷新公告内存缓存失败，已忽略: {}", e.getMessage());
+            }
         }
     }
 

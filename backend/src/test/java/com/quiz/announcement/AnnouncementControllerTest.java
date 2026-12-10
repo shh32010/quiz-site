@@ -1,6 +1,7 @@
 package com.quiz.announcement;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.quiz.admin.AdminAuditService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
@@ -8,6 +9,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -94,5 +96,38 @@ class AnnouncementControllerTest {
         Map<String, Object> refreshed = controller.getAnnouncement();
         assertEquals("v2", refreshed.get("version"));
         verify(jdbc, times(2)).queryForList(anyString());
+    }
+
+    @Test
+    void updateAnnouncementRecordsBeforeSnapshotAndDoesNotPolluteCacheOnAuditFailure() {
+        AdminAuditService audit = mock(AdminAuditService.class);
+        AnnouncementController audited = new AnnouncementController(jdbc, new ObjectMapper(), audit);
+        UUID adminId = UUID.randomUUID();
+
+        when(jdbc.queryForList(contains("from site_announcement")))
+                .thenReturn(List.of(Map.of(
+                        "version", "v1",
+                        "title", "旧标题",
+                        "subtitle", "旧副标题",
+                        "date", "2026 年 11 月 1 日",
+                        "footnote", "旧说明",
+                        "itemsJson", "[]",
+                        "historyJson", "[]"
+                )));
+
+        // 先预热进程内缓存为 v1
+        assertEquals("v1", audited.getAnnouncement().get("version"));
+
+        // 模拟审计落库异常，断言异常抛出且内存缓存仍保留 v1 未被污染
+        doThrow(new DataAccessResourceFailureException("audit failed"))
+                .when(audit).record(eq(adminId), eq("announcement.update"), eq("announcement"), eq("1"), anyString(), any(), any());
+
+        var payload = new AnnouncementController.AnnouncementUpdateReq(
+                "v2", "新标题", "", "", "", List.of(), List.of());
+
+        assertThrows(DataAccessResourceFailureException.class, () -> audited.updateAnnouncement(adminId, payload));
+        assertEquals("v1", audited.getAnnouncement().get("version"));
+        verify(audit).record(eq(adminId), eq("announcement.update"), eq("announcement"), eq("1"), anyString(),
+                argThat(before -> before instanceof Map<?, ?> m && "v1".equals(m.get("version"))), any());
     }
 }

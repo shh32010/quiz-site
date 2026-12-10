@@ -70,7 +70,8 @@ onMounted(() => load(1))
             <span class="text-sm leading-6 text-fg-primary" v-html="renderMathText(q.stem)"></span>
             <p v-if="q.kps" class="mt-0.5 text-xs text-fg-muted">知识点：{{ q.kps }}</p>
           </div>
-          <NuxtLink :to="`/practice?mode=single&target=${q.questionId}&from=/favorites`"
+          <UiBadge v-if="q.available === false" tone="amber" class="mt-0.5 shrink-0">已隔离</UiBadge>
+          <NuxtLink v-else :to="`/practice?mode=single&target=${q.questionId}&from=/favorites`"
                     class="shrink-0 text-xs font-medium text-brand hover:underline">练这题 →</NuxtLink>
           <UiButton variant="ghost" size="sm" class="shrink-0" @click="remove(q.questionId)">移除</UiButton>
         </li>

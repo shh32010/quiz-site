@@ -52,6 +52,9 @@ class EmailVerificationServiceTest {
 
         EmailVerificationService service = new EmailVerificationService(jdbc, mail);
         assertThat(service.verify("raw-token-ok")).isEqualTo("alice@example.com");
+        verify(jdbc).queryForList(contains("not coalesce(p.disabled, false)"), anyString());
+        verify(jdbc).update(contains("and not coalesce(disabled, false)"),
+                eq("alice@example.com"), eq(uid), eq("alice@example.com"), eq("alice@example.com"));
 
         // 2) 已被其他已验证账号占用 -> 拒绝
         when(jdbc.queryForObject(contains("email_verified and id <> ?"), eq(Integer.class), eq("alice@example.com"), eq(uid)))

@@ -63,7 +63,7 @@ public class PracticeHistoryController {
                                     @RequestParam(required = false) Integer type,
                                     @RequestParam(defaultValue = "1") int page,
                                     @RequestParam(defaultValue = "20") int size) {
-        int p = Math.max(page, 1);
+        int p = Math.min(Math.max(page, 1), 100_000);
         int s = Math.min(Math.max(size, 1), 100);
         boolean byType = type != null && type >= 1 && type <= 5;
         String typeFilter = byType
@@ -131,7 +131,7 @@ public class PracticeHistoryController {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("message", "记录不存在"));
         }
 
-        int p = Math.max(page, 1);
+        int p = Math.min(Math.max(page, 1), 100_000);
         int s = Math.min(Math.max(size, 1), 200);
         Integer total = jdbc.queryForObject(
                 "select count(*) from practice_answer where session_id = ? and user_id = ? and deleted_at is null",

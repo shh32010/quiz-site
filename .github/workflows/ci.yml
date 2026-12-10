@@ -14,6 +14,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  schema-check:
+    name: PostgreSQL 17 Clean Schema & PL/pgSQL Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci_smoke_password
+          POSTGRES_DB: quiz_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure PostgreSQL client
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+          fi
+      - name: Import baseline schema and run PL/pgSQL smoke tests
+        env:
+          PGPASSWORD: ci_smoke_password
+        run: |
+          psql -h 127.0.0.1 -U postgres -d quiz_ci -v ON_ERROR_STOP=1 -c "CREATE ROLE quiz_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;"
+          psql -h 127.0.0.1 -U postgres -d quiz_ci -v ON_ERROR_STOP=1 -f docs/sql/00_baseline_schema.sql
+          psql -h 127.0.0.1 -U postgres -d quiz_ci -v ON_ERROR_STOP=1 -f scripts/ci/verify_baseline_smoke.sql
+
   backend:
     name: Backend Test & Package
     runs-on: ubuntu-latest
@@ -30,7 +63,7 @@ jobs:
           distribution: 'corretto'
           cache: maven
       - name: Run unit tests and package
-        run: mvn -B test package -DskipTests=false
+        run: mvn -B package
 
   frontend:
     name: Frontend Test, Audit, Build & Offline E2E

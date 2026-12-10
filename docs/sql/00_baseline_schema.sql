@@ -1,6 +1,6 @@
 -- ============================================================================
 -- quiz-site 生产数据库纯净结构基线（Baseline Schema）
--- 导出基线日期：2026-11-27（PostgreSQL 17，管理后台受控快修/审计表与 P1/P2 全量迁移后，不含业务数据与临时备份表）
+-- 导出基线日期：2026-12-10（PostgreSQL 17，含管理后台受控快修/审计表与审查加固迁移，不含业务数据与临时备份表）
 -- 用途：新环境空库初始化、灾备恢复对照及本地/CI 测试环境建库参考
 -- ============================================================================
 
@@ -41,8 +41,7 @@ SET row_security = off;
 --
 -- Name: public; Type: SCHEMA; Schema: -; Owner: -
 --
-
-CREATE SCHEMA public;
+-- （第 7 行已执行 CREATE SCHEMA IF NOT EXISTS public;，此处不重复建 schema）
 
 
 --
@@ -86,7 +85,7 @@ BEGIN
     -- 二次强校验管理员身份与未封禁状态
     IF p_admin_id IS NULL OR NOT EXISTS (
         SELECT 1 FROM public.profiles
-         WHERE id = p_admin_id AND role = 'admin' AND NOT disabled
+         WHERE id = p_admin_id AND role = 'admin' AND NOT coalesce(disabled, false)
     ) THEN
         RAISE EXCEPTION '无有效管理员权限' USING ERRCODE = '42501';
     END IF;
@@ -105,6 +104,10 @@ BEGIN
     END IF;
     IF p_blank_count IS NOT NULL AND (p_blank_count < 0 OR p_blank_count > 20) THEN
         RAISE EXCEPTION '填空数量必须在 0~20 之间' USING ERRCODE = 'P0001';
+    END IF;
+    IF p_question_type = 4 AND coalesce(p_blank_count, 0) > 1
+       AND v_correct ~ E'[\r\n]' AND position('；' in v_correct) = 0 THEN
+        RAISE EXCEPTION '多空填空题标准答案请使用中文分号「；」分隔，而非换行' USING ERRCODE = 'P0001';
     END IF;
     IF v_status NOT IN ('ok', 'quarantined') THEN
         RAISE EXCEPTION '审核状态仅支持 ok 或 quarantined' USING ERRCODE = 'P0001';
@@ -181,10 +184,20 @@ BEGIN
      WHERE id = p_question_id;
 
     IF v_judge_changed THEN
-        SELECT coalesce(array_agg(DISTINCT session_id), '{}')
+        SELECT coalesce(array_agg(DISTINCT sid), '{}')
           INTO v_sessions
-          FROM public.practice_answer
-         WHERE question_id = p_question_id;
+          FROM (
+              SELECT session_id AS sid
+                FROM public.practice_answer
+               WHERE question_id = p_question_id
+              UNION
+              SELECT sq.session_id AS sid
+                FROM public.session_question sq
+                JOIN public.practice_session s ON s.id = sq.session_id
+               WHERE sq.question_id = p_question_id
+                 AND s.finished_at IS NOT NULL
+                 AND s.deleted_at IS NULL
+          ) affected;
 
         DELETE FROM public.practice_answer WHERE question_id = p_question_id;
         GET DIAGNOSTICS v_ans_cleared = ROW_COUNT;
@@ -192,27 +205,33 @@ BEGIN
         DELETE FROM public.wrong_question WHERE question_id = p_question_id;
         GET DIAGNOSTICS v_wrong_cleared = ROW_COUNT;
 
+        DELETE FROM public.session_question sq
+         USING public.practice_session s
+         WHERE sq.session_id = s.id
+           AND sq.question_id = p_question_id
+           AND s.finished_at IS NOT NULL;
+
         IF cardinality(v_sessions) > 0 THEN
             UPDATE public.practice_session s
                SET score = sub.sc,
                    correct_count = sub.cc,
-                   question_count = sub.cnt,
-                   -- 与 PracticeService.finish 口径一致：总分按会话全部题目（含未答）计算，缺失时保留原值
+                   question_count = coalesce(
+                       (SELECT count(*)::integer
+                          FROM public.session_question sq
+                         WHERE sq.session_id = s.id),
+                       0),
                    total_score = coalesce(
                        (SELECT sum(q2.score)::integer
                           FROM public.session_question sq
                           JOIN public.t_question q2 ON q2.id = sq.question_id
                          WHERE sq.session_id = s.id),
-                       s.total_score)
+                       0)
               FROM (
                    SELECT sid,
-                          count(a.id)::integer AS cnt,
                           coalesce(sum(a.score_got), 0)::integer AS sc,
-                          count(a.id) FILTER (WHERE a.is_correct)::integer AS cc,
-                          coalesce(sum(q.score), 0)::integer AS tot
+                          count(a.id) FILTER (WHERE a.is_correct)::integer AS cc
                      FROM unnest(v_sessions) AS sid
                      LEFT JOIN public.practice_answer a ON a.session_id = sid AND a.deleted_at IS NULL
-                     LEFT JOIN public.t_question q ON q.id = a.question_id
                     GROUP BY sid
               ) sub
              WHERE s.id = sub.sid
@@ -287,11 +306,19 @@ DECLARE
     v_snap jsonb;
     v_note text;
 BEGIN
+    IF p_admin_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM public.profiles
+         WHERE id = p_admin_id AND role = 'admin' AND NOT coalesce(disabled, false)
+    ) THEN
+        RAISE EXCEPTION '无有效管理员权限' USING ERRCODE = '42501';
+    END IF;
+
     SELECT target_id, before_json
       INTO v_target_id, v_snap
       FROM public.admin_audit_log
      WHERE id = p_audit_id
        AND target_type = 'question'
+       AND action IN ('question.update', 'question.rollback')
        AND before_json IS NOT NULL;
 
     IF NOT FOUND THEN
@@ -358,7 +385,7 @@ begin
   update ai_usage
      set cnt = greatest(ai_usage.cnt - 1, 0)
    where user_id = auth.uid()
-     and day = (now() at time zone 'utc')::date
+     and day = (now() at time zone 'Asia/Shanghai')::date
   returning cnt into v_cnt;
   return coalesce(v_cnt, 0);
 end $$;
@@ -379,7 +406,7 @@ begin
     raise exception '未登录' using errcode = '28000';
   end if;
   insert into ai_usage (user_id, day, cnt)
-  values (auth.uid(), (now() at time zone 'utc')::date, 1)
+  values (auth.uid(), (now() at time zone 'Asia/Shanghai')::date, 1)
   on conflict (user_id, day) do update set cnt = ai_usage.cnt + 1
   returning cnt into v_cnt;
   if v_cnt > p_limit then
@@ -525,24 +552,7 @@ begin
 end $$;
 
 
---
--- Name: handle_new_user(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.handle_new_user() RETURNS trigger
-    LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'public'
-    AS $$
-begin
-  insert into profiles (id, username, nickname)
-  values (new.id,
-          nullif(new.raw_user_meta_data ->> 'username', ''),
-          coalesce(new.raw_user_meta_data ->> 'nickname',
-                   new.raw_user_meta_data ->> 'username',
-                   split_part(coalesce(new.email, ''), '@', 1)))
-  on conflict (id) do nothing;
-  return new;
-end $$;
+-- （handle_new_user 属历史 Supabase auth.users 触发器遗留且未绑定任何触发器，纯净基线已移除）
 
 
 --
@@ -552,7 +562,7 @@ end $$;
 CREATE FUNCTION public.is_admin() RETURNS boolean
     LANGUAGE sql STABLE SECURITY DEFINER
     SET search_path TO 'public'
-    AS $$ select exists (select 1 from profiles where id = auth.uid() and role = 'admin') $$;
+    AS $$ select exists (select 1 from profiles where id = auth.uid() and role = 'admin' and not coalesce(disabled, false)) $$;
 
 
 --
@@ -582,8 +592,8 @@ begin
     got := case when v_full then q.score else 0 end;
   elsif q.question_type = 2 then
     declare
-      ans_arr text[] := (select coalesce(array_agg(c order by c), '{}') from unnest(string_to_array(v_ans, null)) c);
-      cor_arr text[] := (select coalesce(array_agg(c order by c), '{}') from unnest(string_to_array(v_cor, null)) c);
+      ans_arr text[] := (select coalesce(array_agg(distinct c order by c), '{}') from unnest(string_to_array(v_ans, null)) c);
+      cor_arr text[] := (select coalesce(array_agg(distinct c order by c), '{}') from unnest(string_to_array(v_cor, null)) c);
     begin
       if coalesce(array_length(ans_arr, 1), 0) = 0 then
         v_full := false; got := 0;
@@ -775,39 +785,7 @@ begin
 end $$;
 
 
---
--- Name: rls_auto_enable(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.rls_auto_enable() RETURNS event_trigger
-    LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog'
-    AS $$
-DECLARE
-  cmd record;
-  tbl name;
-BEGIN
-  FOR cmd IN
-    SELECT *
-    FROM pg_event_trigger_ddl_commands()
-    WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
-      AND object_type IN ('table','partitioned table')
-  LOOP
-     IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') AND cmd.schema_name NOT IN ('pg_catalog','information_schema') AND cmd.schema_name NOT LIKE 'pg_toast%' AND cmd.schema_name NOT LIKE 'pg_temp%' THEN
-      BEGIN
-        SELECT c.relname INTO tbl FROM pg_catalog.pg_class c WHERE c.oid = cmd.objid;
-        EXECUTE format('alter table if exists %I.%I enable row level security', cmd.schema_name, tbl);
-        RAISE LOG 'rls_auto_enable: enabled RLS on %', cmd.object_identity;
-      EXCEPTION
-        WHEN OTHERS THEN
-          RAISE LOG 'rls_auto_enable: failed to enable RLS on %', cmd.object_identity;
-      END;
-     ELSE
-        RAISE LOG 'rls_auto_enable: skip % (either system schema or not in enforced list: %.)', cmd.object_identity, cmd.schema_name;
-     END IF;
-  END LOOP;
-END;
-$$;
+-- （rls_auto_enable 属历史 Supabase 事件触发器遗留且未绑定，纯净基线已移除）
 
 
 --
@@ -832,7 +810,7 @@ begin
   if not found or s.user_id <> v_user then raise exception '会话无效'; end if;
   if s.finished_at is not null then raise exception '会话已结束'; end if;
 
-  select * into q from t_question where id = p_question and not deleted;
+  select * into q from t_question where id = p_question and not deleted and review_status = 'ok';
   if not found then raise exception '题目不存在或已下架'; end if;
 
   v_cor := upper(regexp_replace(coalesce(q.correct, ''), '[^A-Za-z]', '', 'g'));
@@ -842,8 +820,8 @@ begin
     got := case when v_full then q.score else 0 end;
   elsif q.question_type = 2 then
     declare
-      ans_arr text[] := (select coalesce(array_agg(c order by c), '{}') from unnest(string_to_array(v_ans, null)) c);
-      cor_arr text[] := (select coalesce(array_agg(c order by c), '{}') from unnest(string_to_array(v_cor, null)) c);
+      ans_arr text[] := (select coalesce(array_agg(distinct c order by c), '{}') from unnest(string_to_array(v_ans, null)) c);
+      cor_arr text[] := (select coalesce(array_agg(distinct c order by c), '{}') from unnest(string_to_array(v_cor, null)) c);
     begin
       if coalesce(array_length(ans_arr, 1), 0) = 0 then
         v_full := false; got := 0;
@@ -2154,6 +2132,13 @@ CREATE INDEX idx_fav_user ON public.favorite_question USING btree (user_id, crea
 
 
 --
+-- Name: idx_feedback_question_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_feedback_question_status ON public.feedback USING btree (question_id, status) WHERE (question_id IS NOT NULL);
+
+
+--
 -- Name: idx_feedback_status; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -2207,6 +2192,13 @@ CREATE INDEX idx_pa_question ON public.practice_answer USING btree (question_id)
 --
 
 CREATE INDEX idx_pa_user_answered_inc_q ON public.practice_answer USING btree (user_id, answered_at DESC) INCLUDE (question_id);
+
+
+--
+-- Name: idx_practice_answer_answered_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_practice_answer_answered_active ON public.practice_answer USING btree (answered_at DESC) WHERE (deleted_at IS NULL);
 
 
 --
@@ -2542,315 +2534,130 @@ ALTER TABLE ONLY public.user_knowledge_progress
 
 
 --
--- Name: admin_audit_log; Type: ROW SECURITY; Schema: public; Owner: -
+-- 访问控制说明：当前架构已由 Spring Boot 统一鉴权 + PostgreSQL 表/函数最小权限收口，
+-- 不再依赖历史 Supabase anon / authenticated 角色与 PostgREST RLS 策略，以确保纯净 PostgreSQL 17 空库可直接导入。
 --
 
-ALTER TABLE public.admin_audit_log ENABLE ROW LEVEL SECURITY;
-
---
--- Name: ai_explain_cache; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.ai_explain_cache ENABLE ROW LEVEL SECURITY;
-
---
--- Name: ai_usage; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.ai_usage ENABLE ROW LEVEL SECURITY;
-
---
--- Name: email_verification_token; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.email_verification_token ENABLE ROW LEVEL SECURITY;
-
---
--- Name: exam_paper_question; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.exam_paper_question ENABLE ROW LEVEL SECURITY;
-
---
--- Name: favorite_question; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.favorite_question ENABLE ROW LEVEL SECURITY;
-
---
--- Name: feedback fb_admin_all; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY fb_admin_all ON public.feedback TO authenticated USING (public.is_admin()) WITH CHECK (public.is_admin());
-
-
---
--- Name: feedback fb_select_own; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY fb_select_own ON public.feedback FOR SELECT TO authenticated USING ((auth.uid() = user_id));
-
-
---
--- Name: feedback; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.feedback ENABLE ROW LEVEL SECURITY;
-
---
--- Name: kb_asset; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.kb_asset ENABLE ROW LEVEL SECURITY;
-
---
--- Name: kb_entry; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.kb_entry ENABLE ROW LEVEL SECURITY;
-
---
--- Name: kb_revision; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.kb_revision ENABLE ROW LEVEL SECURITY;
-
---
--- Name: practice_answer pa_admin_all; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY pa_admin_all ON public.practice_answer TO authenticated USING (public.is_admin()) WITH CHECK (public.is_admin());
-
-
---
--- Name: practice_answer pa_select_own; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY pa_select_own ON public.practice_answer FOR SELECT TO authenticated USING ((auth.uid() = user_id));
-
-
---
--- Name: page_view; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.page_view ENABLE ROW LEVEL SECURITY;
-
---
--- Name: password_reset_request; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.password_reset_request ENABLE ROW LEVEL SECURITY;
-
---
--- Name: password_reset_token; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.password_reset_token ENABLE ROW LEVEL SECURITY;
-
---
--- Name: practice_answer; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.practice_answer ENABLE ROW LEVEL SECURITY;
-
---
--- Name: practice_session; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.practice_session ENABLE ROW LEVEL SECURITY;
-
---
--- Name: profiles; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
-
---
--- Name: profiles profiles_admin_all; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY profiles_admin_all ON public.profiles TO authenticated USING (public.is_admin()) WITH CHECK (public.is_admin());
-
-
---
--- Name: profiles profiles_select_own; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY profiles_select_own ON public.profiles FOR SELECT TO authenticated USING ((auth.uid() = id));
-
-
---
--- Name: profiles profiles_update_own; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY profiles_update_own ON public.profiles FOR UPDATE TO authenticated USING ((auth.uid() = id)) WITH CHECK ((auth.uid() = id));
-
-
---
--- Name: practice_session ps_admin_all; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY ps_admin_all ON public.practice_session TO authenticated USING (public.is_admin()) WITH CHECK (public.is_admin());
-
-
---
--- Name: practice_session ps_insert_own; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY ps_insert_own ON public.practice_session FOR INSERT TO authenticated WITH CHECK ((auth.uid() = user_id));
-
-
---
--- Name: practice_session ps_select_own; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY ps_select_own ON public.practice_session FOR SELECT TO authenticated USING ((auth.uid() = user_id));
-
-
---
--- Name: practice_session ps_update_own; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY ps_update_own ON public.practice_session FOR UPDATE TO authenticated USING ((auth.uid() = user_id)) WITH CHECK ((auth.uid() = user_id));
-
-
---
--- Name: t_chapter pub_sel_chapter; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY pub_sel_chapter ON public.t_chapter FOR SELECT TO anon, authenticated USING ((NOT deleted));
-
-
---
--- Name: exam_paper_question pub_sel_epq; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY pub_sel_epq ON public.exam_paper_question FOR SELECT TO anon, authenticated USING (true);
-
-
---
--- Name: t_exam_paper pub_sel_paper; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY pub_sel_paper ON public.t_exam_paper FOR SELECT TO anon, authenticated USING ((NOT deleted));
-
-
---
--- Name: t_subject pub_sel_subject; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY pub_sel_subject ON public.t_subject FOR SELECT TO anon, authenticated USING ((NOT deleted));
-
-
---
--- Name: session_question; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.session_question ENABLE ROW LEVEL SECURITY;
-
---
--- Name: session_question sq_insert_own; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY sq_insert_own ON public.session_question FOR INSERT TO authenticated WITH CHECK ((EXISTS ( SELECT 1
-   FROM public.practice_session s
-  WHERE ((s.id = session_question.session_id) AND (s.user_id = auth.uid())))));
-
-
---
--- Name: session_question sq_select_own; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY sq_select_own ON public.session_question FOR SELECT TO authenticated USING ((EXISTS ( SELECT 1
-   FROM public.practice_session s
-  WHERE ((s.id = session_question.session_id) AND (s.user_id = auth.uid())))));
-
-
---
--- Name: t_chapter; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.t_chapter ENABLE ROW LEVEL SECURITY;
-
---
--- Name: t_exam_paper; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.t_exam_paper ENABLE ROW LEVEL SECURITY;
-
---
--- Name: t_knowledge_point; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.t_knowledge_point ENABLE ROW LEVEL SECURITY;
-
---
--- Name: t_question; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.t_question ENABLE ROW LEVEL SECURITY;
-
---
--- Name: t_question_kp; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.t_question_kp ENABLE ROW LEVEL SECURITY;
-
---
--- Name: t_subject; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.t_subject ENABLE ROW LEVEL SECURITY;
-
---
--- Name: t_text_content; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.t_text_content ENABLE ROW LEVEL SECURITY;
-
---
--- Name: user_knowledge_progress; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.user_knowledge_progress ENABLE ROW LEVEL SECURITY;
-
---
--- Name: wrong_question wq_select_own; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY wq_select_own ON public.wrong_question FOR SELECT TO authenticated USING ((auth.uid() = user_id));
-
-
---
--- Name: wrong_question wq_update_own; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY wq_update_own ON public.wrong_question FOR UPDATE TO authenticated USING ((auth.uid() = user_id)) WITH CHECK ((auth.uid() = user_id));
-
-
---
--- Name: wrong_question; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.wrong_question ENABLE ROW LEVEL SECURITY;
-
 --
--- PostgreSQL database dump complete
+-- PostgreSQL database schema baseline complete
 --
 
--- 最小权限补充：ai_quota_refund 与后台受控快修/审计对象仅允许应用角色最小权限调用
+-- 最小权限收口：撤销敏感表与全部 SECURITY DEFINER 函数的 PUBLIC 默认执行权限，仅授予无特权应用角色 quiz_app 精确最小权限
 DO $$
 BEGIN
-  REVOKE ALL ON FUNCTION public.ai_quota_refund() FROM PUBLIC;
-  REVOKE ALL ON TABLE public.admin_audit_log FROM PUBLIC;
+  REVOKE ALL ON TABLE
+    public.admin_audit_log,
+    public.t_question,
+    public.profiles,
+    public.password_reset_token,
+    public.email_verification_token,
+    public.password_reset_request
+  FROM PUBLIC;
+
   REVOKE ALL ON FUNCTION public._admin_apply_question_change(uuid, integer, text, text, text, text, smallint, smallint, smallint, text, text, boolean, text, text) FROM PUBLIC;
-  REVOKE ALL ON FUNCTION public.admin_update_question(uuid, integer, text, text, text, text, smallint, smallint, smallint, text, text, boolean, text) FROM PUBLIC;
   REVOKE ALL ON FUNCTION public.admin_rollback_question(uuid, bigint, text) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.admin_update_question(uuid, integer, text, text, text, text, smallint, smallint, smallint, text, text, boolean, text) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.ai_quota_refund() FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.ai_quota_take(integer) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.finish_session(bigint, integer) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.get_answer(bigint, integer) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.get_question_html(integer) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.get_session_review(bigint) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.handle_feedback(bigint, character varying, text) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.judge_answer(integer, text) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.pick_questions(integer, integer, text[], integer, integer, integer[]) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.pick_questions_for_user(uuid, integer, integer, text[], integer, integer, integer[]) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.submit_answer(bigint, integer, text) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.submit_feedback(integer, character varying, text, character varying) FROM PUBLIC;
+
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quiz_app') THEN
-    GRANT EXECUTE ON FUNCTION public.ai_quota_refund() TO quiz_app;
+    GRANT USAGE ON SCHEMA public, auth TO quiz_app;
+    GRANT EXECUTE ON FUNCTION auth.uid() TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.norm_text(text) TO quiz_app;
+
+    -- 只读题库、讲义与公共视图（严禁直接写 t_question / kb_* 等内容基础表）
+    GRANT SELECT ON TABLE
+      public.t_subject,
+      public.t_chapter,
+      public.t_exam_paper,
+      public.exam_paper_question,
+      public.t_knowledge_point,
+      public.t_question,
+      public.t_question_kp,
+      public.t_text_content,
+      public.kb_entry,
+      public.kb_revision,
+      public.kb_asset,
+      public.v_chapter_counts,
+      public.v_course_counts,
+      public.v_kp_counts,
+      public.v_kp_public,
+      public.v_kp_question_ids,
+      public.v_question_public,
+      public.ai_usage
+    TO quiz_app;
+
+    -- 只追加审计表（禁止应用角色 UPDATE / DELETE）
     GRANT SELECT, INSERT ON TABLE public.admin_audit_log TO quiz_app;
-    GRANT USAGE, SELECT ON SEQUENCE public.admin_audit_log_id_seq TO quiz_app;
-    GRANT EXECUTE ON FUNCTION public.admin_update_question(uuid, integer, text, text, text, text, smallint, smallint, smallint, text, text, boolean, text) TO quiz_app;
+
+    -- 按后端实际 SQL 读写需求精确授予业务表权限
+    GRANT SELECT, INSERT, UPDATE ON TABLE
+      public.profiles,
+      public.practice_session,
+      public.password_reset_request,
+      public.site_announcement,
+      public.user_knowledge_progress
+    TO quiz_app;
+
+    GRANT SELECT, INSERT ON TABLE public.session_question TO quiz_app;
+
+    GRANT SELECT, UPDATE ON TABLE
+      public.practice_answer,
+      public.wrong_question,
+      public.feedback
+    TO quiz_app;
+
+    GRANT SELECT, INSERT, DELETE ON TABLE
+      public.favorite_question,
+      public.page_view
+    TO quiz_app;
+
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+      public.password_reset_token,
+      public.email_verification_token,
+      public.ai_explain_cache
+    TO quiz_app;
+
+    -- 业务自增/Identity 序列（不含只读 kb_* 序列）
+    GRANT USAGE, SELECT ON SEQUENCE
+      public.admin_audit_log_id_seq,
+      public.ai_explain_cache_id_seq,
+      public.email_verification_token_id_seq,
+      public.feedback_id_seq,
+      public.page_view_id_seq,
+      public.password_reset_request_id_seq,
+      public.password_reset_token_id_seq,
+      public.practice_answer_id_seq,
+      public.practice_session_id_seq,
+      public.wrong_question_id_seq
+    TO quiz_app;
+
+    -- 受控业务函数（严禁授予内部私有函数 _admin_apply_question_change）
     GRANT EXECUTE ON FUNCTION public.admin_rollback_question(uuid, bigint, text) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.admin_update_question(uuid, integer, text, text, text, text, smallint, smallint, smallint, text, text, boolean, text) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.ai_quota_refund() TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.ai_quota_take(integer) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.finish_session(bigint, integer) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.get_answer(bigint, integer) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.get_question_html(integer) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.get_session_review(bigint) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.handle_feedback(bigint, character varying, text) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.is_admin() TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.judge_answer(integer, text) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.pick_questions(integer, integer, text[], integer, integer, integer[]) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.pick_questions_for_user(uuid, integer, integer, text[], integer, integer, integer[]) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.submit_answer(bigint, integer, text) TO quiz_app;
+    GRANT EXECUTE ON FUNCTION public.submit_feedback(integer, character varying, text, character varying) TO quiz_app;
   END IF;
 END $$;
