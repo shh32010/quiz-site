@@ -51,18 +51,15 @@ public class KnowledgeService {
         return m;
     }
 
-    /** 大纲树（含知识点数，子树汇总） */
-    @Cacheable(value = "knowledgeTree", key = "#subjectId == null ? 'all' : #subjectId")
-    public List<KnowledgeNode> tree(Integer subjectId) {
+    /** 全量考纲大纲树（只按固定 Key 'all' 缓存且空列表不入缓存，防止无效 subject 穿透与 Key 膨胀） */
+    @Cacheable(value = "knowledgeTree", key = "'all'", unless = "#result == null || #result.isEmpty()")
+    public List<KnowledgeNode> treeAll() {
         List<Chapter> all = chapterRepo.findByDeletedFalseOrderBySubjectIdAscItemOrderAscIdAsc();
         Map<Integer, Integer> counts = directCounts();
 
         Map<Integer, List<Chapter>> byParent = new LinkedHashMap<>();
         List<Chapter> roots = new ArrayList<>();
         for (Chapter c : all) {
-            if (subjectId != null && !subjectId.equals(c.getSubjectId())) {
-                continue;
-            }
             if (c.getParentId() == null) {
                 roots.add(c);
             } else {
@@ -77,6 +74,21 @@ public class KnowledgeService {
             out.add(build(root, byParent, counts));
         }
         return out;
+    }
+
+    /** 按学科过滤全量知识点大纲树 */
+    public List<KnowledgeNode> filterBySubject(List<KnowledgeNode> all, Integer subjectId) {
+        if (subjectId == null) {
+            return all;
+        }
+        return all.stream()
+                .filter(n -> subjectId.equals(n.subjectId()))
+                .toList();
+    }
+
+    /** 大纲树（含知识点数，子树汇总；兼容直接调用） */
+    public List<KnowledgeNode> tree(Integer subjectId) {
+        return filterBySubject(treeAll(), subjectId);
     }
 
     private KnowledgeNode build(Chapter c, Map<Integer, List<Chapter>> byParent, Map<Integer, Integer> counts) {
@@ -116,8 +128,6 @@ public class KnowledgeService {
     /** 节阅读器：节信息 + 新版结构化讲义 entries + 极简旧版锚点映射 kps（仅开放二/三级考纲节点，按小节 ID 缓存且空讲义不入缓存） */
     @Cacheable(value = "knowledgeSection", key = "#id", unless = "#result == null || #result['entries'].isEmpty()")
     public Map<String, Object> section(int id, int page, int size) {
-        int safeSize = Math.min(Math.max(size, 1), 100);
-        int safePage = Math.max(page, 1);
         List<Map<String, Object>> sectionRows = jdbc.queryForList("""
                 select c.id, c.code, c.name, c.level,
                        c.subject_id as "subjectId",
@@ -150,14 +160,15 @@ public class KnowledgeService {
 
         List<Map<String, Object>> entries = loadPublishedEntries(id);
 
+        // 缓存固定写入规范化后的全量分页元信息，防止调用方传入极大 page/size 污染全局缓存
         return Map.of(
                 "section", sectionRows.getFirst(),
                 "entries", entries,
                 "kps", kps,
                 "questions", List.of(),
                 "total", entries.size(),
-                "page", safePage,
-                "size", safeSize
+                "page", 1,
+                "size", entries.size()
         );
     }
 
@@ -191,11 +202,22 @@ public class KnowledgeService {
                   select ch.id from t_chapter ch join sub s on ch.parent_id = s.id where not ch.deleted
                 )
                 select s.id as "nodeId", q.id, q.question_type as "questionType",
-                       q.stem, q.score, q.option_json as "optionJson", q.blank_count as "blankCount"
+                       q.stem, q.score, q.option_json as "optionJson", q.blank_count as "blankCount",
+                       q.has_image as "hasImage",
+                       case when q.has_image then (
+                         select substring(tc.content from '/qimg/[A-Za-z0-9._-]+')
+                           from t_text_content tc where tc.id = q.info_text_content_id
+                       ) end as "imageUrl",
+                       case when q.has_image then (
+                         select string_agg(m[1], ',')
+                           from t_text_content tc, regexp_matches(tc.content, '(/qimg/[A-Za-z0-9._-]+)', 'g') m
+                          where tc.id = q.info_text_content_id
+                       ) end as "imageUrls"
                   from sub s
                   join kb_entry e on e.node_id = s.id and e.status = 'published'
                   join lateral (
-                    select q.id, q.question_type, q.stem, q.score, q.option_json, q.blank_count
+                    select q.id, q.question_type, q.stem, q.score, q.option_json, q.blank_count,
+                           q.has_image, q.info_text_content_id
                       from t_question q
                      where not q.deleted and q.review_status = 'ok' and q.chapter_id = s.id
                      order by case q.qc_grade when 'good' then 0 else 1 end, q.id
@@ -237,23 +259,25 @@ public class KnowledgeService {
     /** 单条考纲节点或旧知识点（用于题目/深链跳转定位到节讲义） */
     public Map<String, Object> detail(int id) {
         List<Map<String, Object>> chapterRows = jdbc.queryForList("""
-                select c.id, c.id as "nodeId", c.parent_id as "sectionId",
+                select c.id, c.id as "nodeId",
+                       case when c.level = 3 then c.parent_id when c.level = 2 then c.id end as "sectionId",
                        c.code as "nodeCode", c.name as "nodeName",
                        c.name as "title",
-                       p.name as "section"
+                       case when c.level = 3 then p.name when c.level = 2 then c.name end as "section"
                   from t_chapter c
-                  left join t_chapter p on p.id = c.parent_id
+                  left join t_chapter p on p.id = c.parent_id and not p.deleted
                  where c.id = ? and not c.deleted
                 """, id);
         if (!chapterRows.isEmpty()) {
             return chapterRows.getFirst();
         }
         List<Map<String, Object>> kpRows = jdbc.queryForList("""
-                select k.id, c.id as "nodeId", c.parent_id as "sectionId",
+                select k.id, c.id as "nodeId",
+                       case when c.level = 3 then c.parent_id when c.level = 2 then c.id end as "sectionId",
                        c.code as "nodeCode", c.name as "nodeName",
                        k.title, k.section, k.content, k.importance
                   from t_knowledge_point k
-                  join t_chapter c on c.id = k.node_id
+                  join t_chapter c on c.id = k.node_id and not c.deleted
                  where k.id = ? and not k.deleted
                 """, id);
         return kpRows.isEmpty() ? null : kpRows.getFirst();
@@ -420,15 +444,20 @@ public class KnowledgeService {
         Integer safePct = progressPct == null ? null : Math.max(0, Math.min(100, progressPct));
         List<Map<String, Object>> rows = jdbc.queryForList("""
                 insert into user_knowledge_progress (user_id, section_id, progress_pct, learned, last_kp_id, updated_at)
-                values (?, ?, coalesce(?, 0), coalesce(?, false), ?, now())
+                select ?, c.id, coalesce(?, 0), coalesce(?, false), ?, now()
+                  from t_chapter c
+                 where c.id = ? and not c.deleted and c.level in (2, 3)
                 on conflict (user_id, section_id) do update
                 set progress_pct = coalesce(?, user_knowledge_progress.progress_pct),
                     learned = coalesce(?, user_knowledge_progress.learned),
                     last_kp_id = coalesce(?, user_knowledge_progress.last_kp_id),
                     updated_at = now()
                 returning progress_pct as "progressPct", learned
-                """, uid, sectionId, safePct, learned, lastKpId, safePct, learned, lastKpId);
-        Map<String, Object> persisted = rows.isEmpty() ? Map.of() : rows.getFirst();
+                """, uid, safePct, learned, lastKpId, sectionId, safePct, learned, lastKpId);
+        if (rows.isEmpty()) {
+            throw new IllegalArgumentException("章节不存在");
+        }
+        Map<String, Object> persisted = rows.getFirst();
         Object pctVal = persisted.get("progressPct");
         int actualPct = pctVal instanceof Number n ? n.intValue() : (safePct == null ? 0 : safePct);
         boolean actualLearned = persisted.containsKey("learned")

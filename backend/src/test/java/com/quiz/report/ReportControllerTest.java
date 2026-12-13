@@ -81,4 +81,37 @@ class ReportControllerTest {
         org.mockito.Mockito.verify(jdbc).queryForMap(contains("at time zone 'Asia/Shanghai'"), eq(uid));
         org.mockito.Mockito.verify(jdbc).queryForList(contains("from session_question x where x.session_id = s.id"), eq(uid));
     }
+
+    @Test
+    void reportFiltersAvailableQuestionsAcrossAllSectionsAndToleratesNullChapterMeta() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UUID uid = UUID.randomUUID();
+
+        when(jdbc.queryForMap(contains("from practice_answer"), eq(uid)))
+                .thenReturn(Map.of("answered", 0, "correct", 0, "activeDays", 0, "score", 0));
+        when(jdbc.queryForMap(contains("from wrong_question"), eq(uid)))
+                .thenReturn(Map.of("total", 0, "pending", 0));
+        when(jdbc.queryForList(contains("from practice_session"), eq(uid))).thenReturn(List.of());
+        java.util.Map<String, Object> nullMetaRow = new java.util.HashMap<>();
+        nullMetaRow.put("chapterCode", null);
+        nullMetaRow.put("chapterName", null);
+        nullMetaRow.put("total", 3L);
+        nullMetaRow.put("correct", 2L);
+        when(jdbc.queryForList(contains("with recursive anc"), eq(uid))).thenReturn(List.of(nullMetaRow));
+        when(jdbc.queryForList(contains("c.level = 3"), eq(uid))).thenReturn(List.of());
+
+        ReportController controller = new ReportController(jdbc);
+        Map<String, Object> res = controller.report(uid);
+
+        assertThat((List<?>) res.get("mastery")).hasSize(1);
+        org.mockito.Mockito.verify(jdbc).queryForMap(
+                org.mockito.ArgumentMatchers.argThat(s -> s != null && s.contains("from practice_answer")
+                        && s.contains("not q.deleted and q.review_status = 'ok'")), eq(uid));
+        org.mockito.Mockito.verify(jdbc).queryForMap(
+                org.mockito.ArgumentMatchers.argThat(s -> s != null && s.contains("from wrong_question")
+                        && s.contains("not q.deleted and q.review_status = 'ok'")), eq(uid));
+        org.mockito.Mockito.verify(jdbc).queryForList(
+                org.mockito.ArgumentMatchers.argThat(s -> s != null && s.contains("c.level = 3")
+                        && s.contains("q.review_status = 'ok'")), eq(uid));
+    }
 }

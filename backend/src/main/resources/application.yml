@@ -3,12 +3,15 @@ server:
   port: 8080
   # 只监听本机，外部统一走 nginx
   address: 127.0.0.1
+  shutdown: graceful
   compression:
     enabled: true
 
 spring:
   application:
     name: quiz-backend
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
 
   datasource:
     # 生产环境在阿里云 ECS 上连本机 PostgreSQL
@@ -19,6 +22,8 @@ spring:
       maximum-pool-size: 15
       minimum-idle: 3
       connection-timeout: 5000
+      data-source-properties:
+        options: "-c statement_timeout=15000"
 
   jpa:
     hibernate:
@@ -69,6 +74,7 @@ quiz:
     base-url: ${QUIZ_AI_URL:https://api.deepseek.com}
     key: ${QUIZ_AI_KEY:${DEEPSEEK_API_KEY:}}
     model: ${QUIZ_AI_MODEL:deepseek-chat}
+    daily-global-limit: ${QUIZ_AI_DAILY_GLOBAL_LIMIT:2000}
 
 management:
   endpoints:
@@ -78,6 +84,7 @@ management:
   endpoint:
     health:
       show-details: when_authorized
+      roles: ADMIN
   health:
     # 未配置 SMTP 时不要让 /actuator/health 因 mail 一直 DOWN
     mail:

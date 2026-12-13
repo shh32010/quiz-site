@@ -288,6 +288,13 @@ test.describe('刷题站核心链路 E2E', () => {
         body: JSON.stringify({ id: '00000000-0000-0000-0000-000000000001', username: 'admin_e2e', role: 'admin' }),
       })
     })
+    await page.route('**/api/feedback/mine', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ rows: [] }),
+      })
+    })
     await page.route('**/api/admin/stats', async (route) => {
       await route.fulfill({
         status: 200,
@@ -496,6 +503,13 @@ test.describe('刷题站核心链路 E2E', () => {
         body: JSON.stringify({ id: '00000000-0000-0000-0000-000000000001', username: 'admin_e2e', role: 'admin' }),
       })
     })
+    await page.route('**/api/feedback/mine', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ rows: [] }),
+      })
+    })
     await page.route('**/api/admin/stats', async (route) => {
       await route.fulfill({
         status: 200,
@@ -550,7 +564,7 @@ test.describe('刷题站核心链路 E2E', () => {
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
-          body: JSON.stringify({ ok: true, judgeChanged: false, answersCleared: 0, wrongCleared: 0, sessionsRecalculated: 0 }),
+          body: JSON.stringify({ ok: true, judgeChanged: true, answersCleared: 1, wrongCleared: 0, sessionsRecalculated: 1 }),
         })
         return
       }
@@ -653,19 +667,29 @@ test.describe('刷题站核心链路 E2E', () => {
       })
     })
 
-    await page.goto('/admin')
+    // 先访问 /me 让全局 UiConfirmHost 提前 Teleport 到 <body>，再经 SPA 跳转进入 /admin，
+    // 验证后挂载的 AdminQuestionEditorModal 不会因 DOM 顺序/z-index 同级遮挡二次确认框
+    await page.goto('/me')
+    const adminEntry = page.locator('main a[href="/admin"]')
+    await expect(adminEntry).toBeVisible()
+    await adminEntry.click()
     await expect(page.getByRole('heading', { name: '管理后台工作台' })).toBeVisible()
 
-    // 1. 切换「反馈与巡检」：快修保存非金标题目，触发 PUT 并刷新反馈列表
+    // 1. 切换「反馈与巡检」：修改分值 + 解析触发判分重算确认框并完成 PUT
     await page.getByRole('tab', { name: /反馈与巡检/ }).click()
     await expect(page.getByText('解析需要补充计算步骤')).toBeVisible()
     const loadsBeforeSave = feedbackLoads
     await page.getByRole('button', { name: '在线快修' }).click()
     const editorDialog = page.getByRole('dialog', { name: /题目详情与快修/ })
     await expect(editorDialog).toBeVisible()
+    await editorDialog.getByLabel(/分值/).fill('3')
     await editorDialog.getByLabel(/题目解析/).fill('按权展开计算：$2^4 = 16$（已校对）。')
     await editorDialog.getByRole('button', { name: '保存修改并刷新缓存' }).click()
+    const judgeConfirm = page.getByRole('dialog', { name: '确认修改判分字段并重算记录' })
+    await expect(judgeConfirm).toBeVisible()
+    await judgeConfirm.getByRole('button', { name: '确认保存并重算' }).click()
     await expect.poll(() => captured.put354502Body).not.toBeNull()
+    expect(captured.put354502Body?.score).toBe(3)
     expect(captured.put354502Body?.analysis).toBe('按权展开计算：$2^4 = 16$（已校对）。')
     await expect.poll(() => feedbackLoads).toBeGreaterThan(loadsBeforeSave)
     await editorDialog.getByRole('button', { name: '关闭' }).click()

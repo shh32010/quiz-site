@@ -451,4 +451,227 @@ class AiServiceTest {
             assertThat(followerRes.get("content")).isEqualTo("接棒成功生成的讲解");
         }
     }
+
+    @Test
+    void explainEnforcesDailyGlobalLimitBeforeTakingUserQuotaOrCallingModel() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        TransactionTemplate tx = recordingTx(new AtomicBoolean(false));
+        StringRedisTemplate redis = scriptableRedis();
+        UUID uid = UUID.randomUUID();
+        stubRegularAnsweredUser(jdbc, uid, 3001, true);
+        when(jdbc.queryForList(contains("from ai_explain_cache"), eq(3001), eq("explain"))).thenReturn(List.of());
+        when(jdbc.queryForList(contains("review_status = 'ok'"), eq(3001)))
+                .thenReturn(List.of(Map.of("stem", "题干", "option_json", "{}", "analysis", "解析")));
+        when(jdbc.queryForObject(contains("sum(cnt)"), eq(Integer.class))).thenReturn(10);
+
+        AtomicBoolean modelCalled = new AtomicBoolean(false);
+        AiService service = new AiService(jdbc, tx, new ObjectMapper(), redis,
+                "https://api.deepseek.com", "test-key", "deepseek-chat", 10) {
+            @Override
+            protected String callModel(String system, String user) {
+                modelCalled.set(true);
+                return "不应调用";
+            }
+        };
+
+        assertThatThrownBy(() -> service.explain(uid, 3001, "explain"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("全站");
+        assertThat(modelCalled.get()).isFalse();
+        verify(jdbc, never()).queryForObject(contains("ai_quota_take"), eq(Integer.class));
+    }
+
+    @Test
+    void explainSkipsPersistingCacheWhenQuestionChangesOrQuarantinesDuringModelCall() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        TransactionTemplate tx = recordingTx(new AtomicBoolean(false));
+        StringRedisTemplate redis = scriptableRedis();
+        UUID uid = UUID.randomUUID();
+        stubRegularAnsweredUser(jdbc, uid, 3002, true);
+        when(jdbc.queryForList(contains("from ai_explain_cache"), eq(3002), eq("explain"))).thenReturn(List.of());
+        // 模型调用前读到旧解析，模型调用后管理员修改了解析（第二次复查返回新行）
+        when(jdbc.queryForList(contains("review_status = 'ok'"), eq(3002)))
+                .thenReturn(List.of(Map.of("stem", "题干", "option_json", "{}", "analysis", "旧错误解析")))
+                .thenReturn(List.of(Map.of("stem", "题干", "option_json", "{}", "analysis", "新正确解析")));
+        when(jdbc.queryForObject(startsWith("select set_config"), eq(String.class), eq(uid.toString()))).thenReturn("");
+        when(jdbc.queryForObject("select ai_quota_take(50)", Integer.class)).thenReturn(1);
+
+        AiService service = new AiService(jdbc, tx, new ObjectMapper(), redis,
+                "https://api.deepseek.com", "test-key", "deepseek-chat") {
+            @Override
+            protected String callModel(String system, String user) {
+                return "基于旧解析的讲解";
+            }
+        };
+
+        Map<String, Object> res = service.explain(uid, 3002, "explain");
+        assertThat(res.get("content")).isEqualTo("基于旧解析的讲解");
+        verify(jdbc, never()).update(contains("insert into ai_explain_cache"), anyInt(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void localReadFallbackOverflowPreservesCappedUserLimit() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        TransactionTemplate tx = recordingTx(new AtomicBoolean(false));
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        when(redis.execute(any(RedisScript.class), anyList(), any(), any(), any()))
+                .thenThrow(new RuntimeException("redis down"));
+        when(jdbc.queryForList(eq("select role from profiles where id = ?"), any(UUID.class)))
+                .thenReturn(List.of(Map.of("role", "user")));
+        when(jdbc.queryForObject(contains("from practice_answer"), eq(Boolean.class), any(UUID.class), anyInt(), any(UUID.class), anyInt()))
+                .thenReturn(true);
+        when(jdbc.queryForList(contains("from ai_explain_cache"), anyInt(), eq("explain")))
+                .thenReturn(List.of(Map.of("answer_md", "已有讲解", "model", "deepseek-chat")));
+
+        AiService service = new AiService(jdbc, tx, new ObjectMapper(), redis,
+                "https://api.deepseek.com", "test-key", "deepseek-chat", 2000, 3);
+
+        UUID cappedUser = UUID.randomUUID();
+        for (int qid = 1; qid <= 200; qid++) {
+            assertThat(service.explain(cappedUser, qid, "explain").get("cached")).isEqualTo(true);
+        }
+        assertThatThrownBy(() -> service.explain(cappedUser, 201, "explain"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("200 题上限");
+
+        // 其他账号刷阅读触发容量上限 3，不能清空 cappedUser 的 200 题上限
+        for (int i = 0; i < 6; i++) {
+            assertThat(service.explain(UUID.randomUUID(), 1, "explain").get("cached")).isEqualTo(true);
+        }
+        assertThatThrownBy(() -> service.explain(cappedUser, 202, "explain"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("200 题上限");
+    }
+
+    @Test
+    void weeklyCoalescesConcurrentRequestsViaSingleFlight() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        TransactionTemplate tx = recordingTx(new AtomicBoolean(false));
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(valueOps);
+        UUID uid = UUID.randomUUID();
+
+        when(jdbc.queryForList(contains("from wrong_question w"), eq(uid)))
+                .thenReturn(List.of(Map.of("wrongCount", 3, "stem", "TCP 三次握手", "catL1", "A3", "catL3", "传输层")));
+        when(valueOps.get(anyString())).thenReturn(null);
+        when(jdbc.queryForObject(startsWith("select set_config"), eq(String.class), eq(uid.toString()))).thenReturn("");
+        when(jdbc.queryForObject("select ai_quota_take(50)", Integer.class)).thenReturn(1);
+
+        var modelEntered = new java.util.concurrent.CountDownLatch(1);
+        var releaseModel = new java.util.concurrent.CountDownLatch(1);
+        var modelCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        AiService service = new AiService(jdbc, tx, new ObjectMapper(), redis,
+                "https://api.deepseek.com", "test-key", "deepseek-chat") {
+            @Override
+            protected String callModel(String system, String user) {
+                modelCalls.incrementAndGet();
+                modelEntered.countDown();
+                try {
+                    releaseModel.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return "并发合并周报";
+            }
+        };
+
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var f1 = pool.submit(() -> service.weekly(uid));
+            assertThat(modelEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            var f2 = pool.submit(() -> service.weekly(uid));
+            Thread.sleep(80);
+            releaseModel.countDown();
+
+            assertThat(f1.get(5, java.util.concurrent.TimeUnit.SECONDS).get("content")).isEqualTo("并发合并周报");
+            assertThat(f2.get(5, java.util.concurrent.TimeUnit.SECONDS).get("content")).isEqualTo("并发合并周报");
+            assertThat(modelCalls.get()).isEqualTo(1);
+            verify(jdbc, times(1)).queryForObject("select ai_quota_take(50)", Integer.class);
+        }
+    }
+
+    @Test
+    void variantValidatesJsonBeforeCachingAndStripsCodeFence() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        TransactionTemplate tx = recordingTx(new AtomicBoolean(false));
+        StringRedisTemplate redis = scriptableRedis();
+        UUID uid = UUID.randomUUID();
+        stubRegularAnsweredUser(jdbc, uid, 4001, true);
+        stubRegularAnsweredUser(jdbc, uid, 4002, true);
+        when(jdbc.queryForList(contains("from ai_explain_cache"), anyInt())).thenReturn(List.of());
+        when(jdbc.queryForList(contains("from t_question"), anyInt()))
+                .thenReturn(List.of(Map.of("stem", "题干", "option_json", "{}", "correct", "A", "analysis", "解析")));
+        when(jdbc.queryForObject(startsWith("select set_config"), eq(String.class), eq(uid.toString()))).thenReturn("");
+        when(jdbc.queryForObject("select ai_quota_take(50)", Integer.class)).thenReturn(1);
+
+        // 1) 非 JSON 文本不得写入永久缓存
+        AiService invalidService = new AiService(jdbc, tx, new ObjectMapper(), redis,
+                "https://api.deepseek.com", "test-key", "deepseek-chat") {
+            @Override
+            protected String callModel(String system, String user) {
+                return "抱歉，暂时无法生成标准格式变式题。";
+            }
+        };
+        invalidService.variant(uid, 4001);
+        verify(jdbc, never()).update(contains("insert into ai_explain_cache"), eq(4001), anyString(), anyString());
+
+        // 2) 带 ```json 围栏的合法 JSON 需剥离围栏并写入规范化 JSON
+        AiService fencedService = new AiService(jdbc, tx, new ObjectMapper(), redis,
+                "https://api.deepseek.com", "test-key", "deepseek-chat") {
+            @Override
+            protected String callModel(String system, String user) {
+                return "```json\n{\"stem\":\"新题干\",\"options\":{\"A\":\"1\",\"B\":\"2\"},\"answer\":\"A\",\"explanation\":\"解析\"}\n```";
+            }
+        };
+        fencedService.variant(uid, 4002);
+        verify(jdbc).update(contains("insert into ai_explain_cache"), eq(4002),
+                argThat((String s) -> s != null && !s.contains("```") && s.contains("\"stem\":\"新题干\"")),
+                eq("deepseek-chat"));
+    }
+
+    @Test
+    void singleFlightReleasesFollowersImmediatelyWhenLeaderThrowsError() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        TransactionTemplate tx = recordingTx(new AtomicBoolean(false));
+        StringRedisTemplate redis = scriptableRedis();
+        UUID uid1 = UUID.randomUUID();
+        UUID uid2 = UUID.randomUUID();
+        stubRegularAnsweredUser(jdbc, uid1, 4003, true);
+        stubRegularAnsweredUser(jdbc, uid2, 4003, true);
+        when(jdbc.queryForList(contains("from ai_explain_cache"), eq(4003), eq("explain"))).thenReturn(List.of());
+        when(jdbc.queryForList(contains("review_status = 'ok'"), eq(4003)))
+                .thenReturn(List.of(Map.of("stem", "题干", "option_json", "{}", "analysis", "解析")));
+        when(jdbc.queryForObject(startsWith("select set_config"), eq(String.class), anyString())).thenReturn("");
+        when(jdbc.queryForObject("select ai_quota_take(50)", Integer.class)).thenReturn(1);
+
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        AiService service = new AiService(jdbc, tx, new ObjectMapper(), redis,
+                "https://api.deepseek.com", "test-key", "deepseek-chat") {
+            @Override
+            protected String callModel(String system, String user) {
+                entered.countDown();
+                try {
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new AssertionError("simulated fatal error");
+            }
+        };
+
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var f1 = pool.submit(() -> service.explain(uid1, 4003, "explain"));
+            assertThat(entered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            var f2 = pool.submit(() -> service.explain(uid2, 4003, "explain"));
+            Thread.sleep(80);
+            release.countDown();
+
+            assertThatThrownBy(() -> f1.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(AssertionError.class);
+            assertThatThrownBy(() -> f2.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class);
+        }
+    }
 }

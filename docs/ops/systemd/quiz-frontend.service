@@ -1,32 +1,53 @@
 # 归档路径：/etc/systemd/system/quiz-frontend.service（脱敏模板）
 # 仅绑定本机回环地址 127.0.0.1:3100，外部流量统一经同机 Nginx 反代接入。
-# 使用前请确认系统账号 quizapp 存在且 /opt/quiz-frontend 可读。
+# 使用前请创建独立系统账号：useradd -r -s /usr/sbin/nologin quiz-frontend 并执行 chown -R quiz-frontend:quiz-frontend /opt/quiz-frontend
 
 [Unit]
 Description=Quiz Frontend (Nuxt 3)
-After=network.target
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
-User=quizapp
-Group=quizapp
+User=quiz-frontend
+Group=quiz-frontend
 WorkingDirectory=/opt/quiz-frontend
 Environment=HOST=127.0.0.1
 Environment=PORT=3100
 Environment=NODE_ENV=production
-ExecStart=/usr/local/bin/node /opt/quiz-frontend/.output/server/index.mjs
+ExecStart=/usr/local/bin/node --max-old-space-size=384 /opt/quiz-frontend/.output/server/index.mjs
 Restart=always
 RestartSec=5
+TimeoutStopSec=30
+MemoryHigh=512M
+MemoryMax=640M
+TasksMax=128
+UMask=0077
 
-# 最小权限沙箱加固
+# 最小权限沙箱加固（V8 JIT 需要可执行映射，严禁启用 MemoryDenyWriteExecute）
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectProc=invisible
+ProcSubset=pid
 RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 ReadOnlyPaths=/opt/quiz-frontend
+InaccessiblePaths=/opt/quiz-site /opt/quiz-backend
 
 [Install]
 WantedBy=multi-user.target

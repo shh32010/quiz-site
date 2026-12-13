@@ -2,6 +2,7 @@
 // 知识点入口：课程/技能卡片 + 跨设备继续学习 + 搜索
 import { ALL_COURSES } from '~/utils/constants'
 import { type KNode } from '~/utils/knowledge'
+import { isPositiveIntParam } from '~/utils/route'
 
 useHead({ title: '知识点学习' })
 
@@ -13,11 +14,16 @@ const lastSection = ref<{ id: number; name: string; courseName: string } | null>
 const learnedCount = ref(0)
 
 // 兼容旧链接 /knowledge?kp=123（服务端 302，避免旧链接被当成入口页收录）
-if (Number(route.query.kp)) {
+if (isPositiveIntParam(route.query.kp)) {
   await navigateTo(`/knowledge/kp/${Number(route.query.kp)}`, { replace: true, redirectCode: 302 })
 }
 
 const { data: tree, error } = await useFetch<KNode[]>('/api/knowledge/tree')
+
+if (import.meta.server && error.value) {
+  const event = useRequestEvent()
+  if (event) setResponseStatus(event, 503)
+}
 
 onMounted(async () => {
   let localSet = new Set<number>()
@@ -32,8 +38,12 @@ onMounted(async () => {
   } catch { /* 忽略 */ }
 
   if (api.hasToken()) {
+    const { authSeq } = useAuth()
+    const seq = authSeq.value
     try {
       const remote = await api.get<any>('/api/knowledge/progress')
+      // 若拉取期间登出或切换账号，忽略陈旧响应避免写错本地记录
+      if (authSeq.value !== seq || !api.hasToken()) return
       const rows = Array.isArray(remote?.rows) ? remote.rows : []
       for (const r of rows) {
         const sid = Number(r.sectionId)

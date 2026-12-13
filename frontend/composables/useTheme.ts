@@ -35,10 +35,14 @@ export function useTheme() {
   }
 
   function init() {
-    if (import.meta.server || initialized.value) return
-    const stored = localStorage.getItem(STORAGE_KEY)
-    if (stored === 'light' || stored === 'dark' || stored === 'system') {
-      pref.value = stored
+    if (import.meta.server || typeof window === 'undefined' || initialized.value) return
+    try {
+      const stored = localStorage.getItem(STORAGE_KEY)
+      if (stored === 'light' || stored === 'dark' || stored === 'system') {
+        pref.value = stored
+      }
+    } catch {
+      // 隐私模式下拒绝访问 localStorage 时沿用默认 system 主题
     }
     initialized.value = true
     apply()
@@ -49,8 +53,12 @@ export function useTheme() {
 
   function setPreference(next: ThemePreference) {
     pref.value = next
-    if (import.meta.client) {
-      localStorage.setItem(STORAGE_KEY, next)
+    if (!import.meta.server && typeof window !== 'undefined') {
+      try {
+        localStorage.setItem(STORAGE_KEY, next)
+      } catch {
+        // 忽略受限存储写入失败，仍即时应用本次会话主题
+      }
       apply()
     }
   }

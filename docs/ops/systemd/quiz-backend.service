@@ -1,36 +1,58 @@
 # 归档路径：/etc/systemd/system/quiz-backend.service（脱敏模板）
 # 上线前准备：
-#   1. 创建无登录低权系统账号：useradd -r -s /usr/sbin/nologin quizapp
-#   2. 敏感凭据文件收口权限：chown root:quizapp /opt/quiz-site/.dbapp.env /opt/quiz-site/.backend.env && chmod 640 /opt/quiz-site/.dbapp.env /opt/quiz-site/.backend.env
-#   3. 应用目录归属：chown -R quizapp:quizapp /opt/quiz-backend
+#   1. 创建独立无登录低权系统账号：useradd -r -s /usr/sbin/nologin quiz-backend
+#   2. 敏感凭据文件收口权限（仅 root 可读，由 systemd PID 1 注入环境变量）：chown root:root /opt/quiz-site/.dbapp.env /opt/quiz-site/.backend.env && chmod 600 /opt/quiz-site/.dbapp.env /opt/quiz-site/.backend.env
+#   3. 应用目录归属：chown -R quiz-backend:quiz-backend /opt/quiz-backend
 #   4. 严禁在单元文件中明文硬编码密码或密钥。
 
 [Unit]
 Description=Quiz Backend (Spring Boot)
-After=network.target postgresql.service redis-server.service
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target postgresql.service redis-server.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
-User=quizapp
-Group=quizapp
+User=quiz-backend
+Group=quiz-backend
 WorkingDirectory=/opt/quiz-backend
-EnvironmentFile=/opt/quiz-site/.dbapp.env
-EnvironmentFile=/opt/quiz-site/.backend.env
+# 默认值前置，允许 EnvironmentFile 覆盖数据库地址或账号
 Environment=QUIZ_DB_USER=quiz_app
 Environment=QUIZ_DB_URL=jdbc:postgresql://127.0.0.1:5432/quiz
+EnvironmentFile=/opt/quiz-site/.dbapp.env
+EnvironmentFile=/opt/quiz-site/.backend.env
 ExecStart=/usr/bin/java -Xmx512m -jar /opt/quiz-backend/quiz-backend-0.1.0.jar
 Restart=always
 RestartSec=5
+TimeoutStopSec=30
+MemoryHigh=640M
+MemoryMax=768M
+TasksMax=256
+LimitNOFILE=65536
+UMask=0077
 
-# 最小权限沙箱加固
+# 最小权限沙箱加固（JVM JIT 需要可执行映射，严禁启用 MemoryDenyWriteExecute）
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectProc=invisible
+ProcSubset=pid
 RestrictSUIDSGID=true
-ReadOnlyPaths=/opt/quiz-site /opt/quiz-backend
+LockPersonality=true
+RestrictNamespaces=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadOnlyPaths=/opt/quiz-backend
 
 [Install]
 WantedBy=multi-user.target

@@ -36,25 +36,28 @@ if [ -z "${QUIZ_TEST_USER:-}" ] || [ -z "${QUIZ_TEST_PASS:-}" ]; then
   echo "  请先通过环境变量设置测试账号：QUIZ_TEST_USER / QUIZ_TEST_PASS" >&2
   exit 1
 fi
-LOGIN_BODY=$(python3 -c 'import json,os; print(json.dumps({"username":os.environ["QUIZ_TEST_USER"],"password":os.environ["QUIZ_TEST_PASS"]}))')
-TOKEN=$(curl -fsS -X POST "$B/api/auth/login" -H 'Content-Type: application/json' \
-  -d "$LOGIN_BODY" \
+TOKEN=$(python3 -c 'import json,os; print(json.dumps({"username":os.environ["QUIZ_TEST_USER"],"password":os.environ["QUIZ_TEST_PASS"]}))' \
+  | curl -fsS -X POST "$B/api/auth/login" -H 'Content-Type: application/json' --data-binary @- \
   | python3 -c 'import sys,json; print(json.load(sys.stdin).get("token",""))')
 if [ -z "$TOKEN" ]; then
   echo "  [FAIL] 登录未返回有效 token" >&2
   exit 1
 fi
+AUTH_CFG=$(mktemp)
+chmod 600 "$AUTH_CFG"
+trap 'rm -f "${AUTH_CFG:-}"' EXIT
+printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$AUTH_CFG"
 echo "  登录 token 长度: ${#TOKEN}"
 assert_status 401 "未登录 /api/wrong" "$B/api/wrong"
 assert_status 401 "未登录 /api/admin/stats" "$B/api/admin/stats"
 assert_status 401 "未登录 /api/admin/questions" "$B/api/admin/questions"
-assert_status 200 "已登录 /api/wrong" "$B/api/wrong" -H "Authorization: Bearer $TOKEN"
+assert_status 200 "已登录 /api/wrong" "$B/api/wrong" -K "$AUTH_CFG"
 for admin_ep in /api/admin/stats /api/admin/questions /api/admin/users /api/admin/audit-logs /api/admin/patrol/high-wrong /api/admin/cache/status; do
-  assert_status 403 "非管理员 $admin_ep" "$B$admin_ep" -H "Authorization: Bearer $TOKEN"
+  assert_status 403 "非管理员 $admin_ep" "$B$admin_ep" -K "$AUTH_CFG"
 done
 
 echo "=== 四、完整刷题链路 ==="
-SID=$(curl -fsS -X POST "$B/api/practice/start" -H "Authorization: Bearer $TOKEN" \
+SID=$(curl -fsS -X POST "$B/api/practice/start" -K "$AUTH_CFG" \
   -H 'Content-Type: application/json' -d '{"mode":"chapter","target":"40","limit":3}' \
   | python3 -c 'import sys,json; print(json.load(sys.stdin).get("sessionId",""))')
 if [ -z "$SID" ]; then
@@ -62,30 +65,30 @@ if [ -z "$SID" ]; then
   exit 1
 fi
 echo "  会话: $SID"
-QID=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$B/api/practice/$SID/next" \
+QID=$(curl -fsS -K "$AUTH_CFG" "$B/api/practice/$SID/next" \
   | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["question"]["id"] if d.get("kind")=="question" else "")')
 if [ -z "$QID" ]; then
   echo "  [FAIL] 拉取首题失败" >&2
   exit 1
 fi
 echo "  取题: $QID"
-printf '  提交 A: '; curl -fsS -X POST "$B/api/practice/$SID/answer" -H "Authorization: Bearer $TOKEN" \
+printf '  提交 A: '; curl -fsS -X POST "$B/api/practice/$SID/answer" -K "$AUTH_CFG" \
   -H 'Content-Type: application/json' -d "{\"questionId\":$QID,\"answer\":\"A\"}"; echo
-REVIEW_BODY=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$B/api/practice/$SID/review/$QID")
+REVIEW_BODY=$(curl -fsS -K "$AUTH_CFG" "$B/api/practice/$SID/review/$QID")
 printf '  复盘:   %.80s\n' "$REVIEW_BODY"
-printf '  交卷:   '; curl -fsS -X POST "$B/api/practice/$SID/finish" -H "Authorization: Bearer $TOKEN"; echo
+printf '  交卷:   '; curl -fsS -X POST "$B/api/practice/$SID/finish" -K "$AUTH_CFG"; echo
 
 echo "=== 五、组卷 / 报告 / AI ==="
-COMPOSE_RESP=$(curl -fsS -X POST "$B/api/compose/start" -H "Authorization: Bearer $TOKEN" \
+COMPOSE_RESP=$(curl -fsS -X POST "$B/api/compose/start" -K "$AUTH_CFG" \
   -H 'Content-Type: application/json' -d '{"subject":5}')
 printf '  组卷:   %s\n' "$COMPOSE_RESP"
 CSID=$(printf '%s' "$COMPOSE_RESP" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("sessionId",""))')
 if [ -n "$CSID" ]; then
-  curl -fsS -X POST "$B/api/practice/$CSID/finish" -H "Authorization: Bearer $TOKEN" > /dev/null
+  curl -fsS -X POST "$B/api/practice/$CSID/finish" -K "$AUTH_CFG" > /dev/null
 fi
-REPORT_BODY=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$B/api/report")
+REPORT_BODY=$(curl -fsS -K "$AUTH_CFG" "$B/api/report")
 printf '  报告:   %.100s\n' "$REPORT_BODY"
-printf '  AI(引导): '; curl -fsS -X POST "$B/api/ai/explain" -H "Authorization: Bearer $TOKEN" \
+printf '  AI(引导): '; curl -fsS -X POST "$B/api/ai/explain" -K "$AUTH_CFG" \
   -H 'Content-Type: application/json' -d "{\"questionId\":$QID,\"mode\":\"guide\"}" --max-time 60 \
   | python3 -c 'import sys,json; d=json.load(sys.stdin); assert len(d.get("content","")) > 0, "AI 返回内容为空"; print("cached=",d.get("cached"),"len=",len(d.get("content","")))'
 echo "=== 验收全部通过 ==="

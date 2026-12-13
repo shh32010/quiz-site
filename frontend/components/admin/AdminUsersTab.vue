@@ -33,6 +33,7 @@ const total = ref(0)
 const loading = ref(false)
 const error = ref('')
 const busyKey = ref('')
+const confirming = ref(false)
 const resetBannerRef = ref<HTMLElement | null>(null)
 let ticketsSeq = 0
 let usersSeq = 0
@@ -95,7 +96,7 @@ async function loadUsers(targetPage = page.value) {
 }
 
 async function resetByUsername(targetName?: string) {
-  if (busyKey.value) return
+  if (busyKey.value || confirming.value) return
   resetError.value = ''
   resetResult.value = null
   const name = (targetName ?? resetUserInput.value).trim()
@@ -103,12 +104,18 @@ async function resetByUsername(targetName?: string) {
     resetError.value = '请输入用户名'
     return
   }
-  const ok = await ask({
-    title: '生成一次性临时密码',
-    message: `确定为用户「${name}」生成临时密码？该用户当前所有已登录设备将被强制踢下线。`,
-    confirmText: '生成临时密码',
-    danger: true,
-  })
+  confirming.value = true
+  let ok = false
+  try {
+    ok = await ask({
+      title: '生成一次性临时密码',
+      message: `确定为用户「${name}」生成临时密码？该用户当前所有已登录设备将被强制踢下线。`,
+      confirmText: '生成临时密码',
+      danger: true,
+    })
+  } finally {
+    confirming.value = false
+  }
   if (!ok) return
   busyKey.value = `reset:${name}`
   try {
@@ -128,15 +135,21 @@ async function resetByUsername(targetName?: string) {
 }
 
 async function approveTicket(t: AdminPasswordResetTicket) {
-  if (busyKey.value) return
+  if (busyKey.value || confirming.value) return
   resetError.value = ''
   resetResult.value = null
-  const ok = await ask({
-    title: '处理找回密码申请',
-    message: `确定为工单 #${t.id}（用户「${t.username}」）重置密码并生成临时密码吗？`,
-    confirmText: '重置并发放密码',
-    danger: true,
-  })
+  confirming.value = true
+  let ok = false
+  try {
+    ok = await ask({
+      title: '处理找回密码申请',
+      message: `确定为工单 #${t.id}（用户「${t.username}」）重置密码并生成临时密码吗？`,
+      confirmText: '重置并发放密码',
+      danger: true,
+    })
+  } finally {
+    confirming.value = false
+  }
   if (!ok) return
   busyKey.value = `ticket-approve:${t.id}`
   try {
@@ -157,14 +170,20 @@ async function approveTicket(t: AdminPasswordResetTicket) {
 }
 
 async function rejectTicket(t: AdminPasswordResetTicket) {
-  if (busyKey.value) return
+  if (busyKey.value || confirming.value) return
   const note = (rejectNotes.value[t.id] ?? '').trim() || '信息核验未通过，已驳回'
-  const ok = await ask({
-    title: '驳回找回密码申请',
-    message: `确定驳回「${t.username}」的找回密码申请（#${t.id}）吗？`,
-    confirmText: '确认驳回',
-    danger: true,
-  })
+  confirming.value = true
+  let ok = false
+  try {
+    ok = await ask({
+      title: '驳回找回密码申请',
+      message: `确定驳回「${t.username}」的找回密码申请（#${t.id}）吗？`,
+      confirmText: '确认驳回',
+      danger: true,
+    })
+  } finally {
+    confirming.value = false
+  }
   if (!ok) return
   busyKey.value = `ticket-reject:${t.id}`
   try {
@@ -189,14 +208,20 @@ async function copyText(text: string, label: string) {
 }
 
 async function toggleUnlimited(u: AdminUserRow) {
-  if (busyKey.value) return
+  if (busyKey.value || confirming.value) return
   const nextRole = u.role === 'unlimited' ? 'user' : 'unlimited'
   const label = nextRole === 'unlimited' ? '授予免限角色（不受每日 200 题限制）' : '恢复为普通用户（恢复每日 200 题限制）'
-  const ok = await ask({
-    title: '修改用户角色',
-    message: `确定将「${u.username}」${label}吗？下次请求立即生效。`,
-    confirmText: '确认切换',
-  })
+  confirming.value = true
+  let ok = false
+  try {
+    ok = await ask({
+      title: '修改用户角色',
+      message: `确定将「${u.username}」${label}吗？下次请求立即生效。`,
+      confirmText: '确认切换',
+    })
+  } finally {
+    confirming.value = false
+  }
   if (!ok) return
   busyKey.value = `role:${u.id}`
   try {
@@ -212,16 +237,22 @@ async function toggleUnlimited(u: AdminUserRow) {
 }
 
 async function toggleDisabled(u: AdminUserRow) {
-  if (busyKey.value) return
+  if (busyKey.value || confirming.value) return
   const nextDisabled = !u.disabled
-  const ok = await ask({
-    title: nextDisabled ? '停用账号' : '解封账号',
-    message: nextDisabled
-      ? `确定停用账号「${u.username}」吗？该账号所有在线会话将立即失效且无法再次登录。`
-      : `确定解封账号「${u.username}」并恢复正常登录吗？`,
-    confirmText: nextDisabled ? '确认停用' : '确认解封',
-    danger: nextDisabled,
-  })
+  confirming.value = true
+  let ok = false
+  try {
+    ok = await ask({
+      title: nextDisabled ? '停用账号' : '解封账号',
+      message: nextDisabled
+        ? `确定停用账号「${u.username}」吗？该账号所有在线会话将立即失效且无法再次登录。`
+        : `确定解封账号「${u.username}」并恢复正常登录吗？`,
+      confirmText: nextDisabled ? '确认停用' : '确认解封',
+      danger: nextDisabled,
+    })
+  } finally {
+    confirming.value = false
+  }
   if (!ok) return
   busyKey.value = `status:${u.id}`
   try {
@@ -237,13 +268,19 @@ async function toggleDisabled(u: AdminUserRow) {
 }
 
 async function kickUser(u: AdminUserRow) {
-  if (busyKey.value) return
-  const ok = await ask({
-    title: '强制踢下线',
-    message: `确定强制吊销「${u.username}」在所有设备上的当前登录态吗？（不修改其密码）`,
-    confirmText: '强制下线',
-    danger: true,
-  })
+  if (busyKey.value || confirming.value) return
+  confirming.value = true
+  let ok = false
+  try {
+    ok = await ask({
+      title: '强制踢下线',
+      message: `确定强制吊销「${u.username}」在所有设备上的当前登录态吗？（不修改其密码）`,
+      confirmText: '强制下线',
+      danger: true,
+    })
+  } finally {
+    confirming.value = false
+  }
   if (!ok) return
   busyKey.value = `kick:${u.id}`
   try {
@@ -285,7 +322,7 @@ onMounted(() => {
       <form class="flex flex-wrap gap-2" @submit.prevent="resetByUsername()">
         <input v-model="resetUserInput" placeholder="输入用户名直接重置密码…"
                class="min-h-10 min-w-0 flex-1 rounded-lg border border-line-strong bg-surface-card px-3 text-xs text-fg-primary outline-none focus:border-brand sm:max-w-xs" />
-        <button type="submit" :disabled="Boolean(busyKey)"
+        <button type="submit" :disabled="Boolean(busyKey) || confirming"
                 class="min-h-10 rounded-lg bg-brand px-4 text-xs font-medium text-white hover:bg-brand-hover disabled:opacity-50">
           生成临时密码
         </button>
@@ -327,14 +364,14 @@ onMounted(() => {
           <p v-if="t.adminNote && t.status !== 'open'" class="text-fg-muted">处理记录：{{ t.adminNote }}（{{ fmtTime(t.handledAt) }}）</p>
 
           <div v-if="t.status === 'open'" class="flex flex-wrap items-center gap-2 pt-0.5">
-            <button type="button" :disabled="Boolean(busyKey)"
+            <button type="button" :disabled="Boolean(busyKey) || confirming"
                     class="min-h-9 rounded-lg bg-brand px-3 font-medium text-white hover:bg-brand-hover disabled:opacity-50"
                     @click="approveTicket(t)">
               重置并发放临时密码
             </button>
             <input v-model="rejectNotes[t.id]" placeholder="可选填写驳回原因…"
                    class="min-h-9 min-w-0 flex-1 rounded-lg border border-line-strong bg-surface-card px-2.5 text-fg-primary outline-none focus:border-brand sm:max-w-xs" />
-            <button type="button" :disabled="Boolean(busyKey)"
+            <button type="button" :disabled="Boolean(busyKey) || confirming"
                     class="min-h-9 rounded-lg border border-line-strong px-3 text-fg-secondary hover:border-danger-fg hover:text-danger-fg disabled:opacity-50"
                     @click="rejectTicket(t)">
               驳回申请
@@ -404,22 +441,22 @@ onMounted(() => {
             累计 {{ u.sessions }} 卷 / {{ u.answers }} 题 · 今日 {{ u.todayAnswers ?? 0 }} 题 / AI {{ u.todayAiUsed ?? 0 }} 次
           </p>
           <div v-if="u.role !== 'admin'" class="flex flex-wrap gap-1.5 pt-1">
-            <button type="button" :disabled="Boolean(busyKey)"
+            <button type="button" :disabled="Boolean(busyKey) || confirming"
                     class="min-h-9 rounded-lg border border-line-strong px-2.5 text-fg-primary hover:border-brand disabled:opacity-50"
                     @click="toggleUnlimited(u)">
               {{ u.role === 'unlimited' ? '恢复普通' : '设为免限' }}
             </button>
-            <button type="button" :disabled="Boolean(busyKey)"
+            <button type="button" :disabled="Boolean(busyKey) || confirming"
                     class="min-h-9 rounded-lg border border-line-strong px-2.5 text-fg-secondary disabled:opacity-50"
                     @click="resetByUsername(u.username)">
               重置密码
             </button>
-            <button type="button" :disabled="Boolean(busyKey)"
+            <button type="button" :disabled="Boolean(busyKey) || confirming"
                     class="min-h-9 rounded-lg border border-line-strong px-2.5 text-fg-secondary disabled:opacity-50"
                     @click="kickUser(u)">
               踢下线
             </button>
-            <button type="button" :disabled="Boolean(busyKey)"
+            <button type="button" :disabled="Boolean(busyKey) || confirming"
                     class="min-h-9 rounded-lg border px-2.5 disabled:opacity-50"
                     :class="u.disabled ? 'border-success-border text-success-fg' : 'border-line-strong text-danger-fg'"
                     @click="toggleDisabled(u)">
@@ -466,22 +503,22 @@ onMounted(() => {
               </td>
               <td class="py-1.5">
                 <div v-if="u.role !== 'admin'" class="flex items-center gap-1.5">
-                  <button type="button" :disabled="Boolean(busyKey)"
+                  <button type="button" :disabled="Boolean(busyKey) || confirming"
                           class="min-h-8 rounded border border-line-strong px-2 text-fg-primary hover:border-brand hover:text-brand disabled:opacity-50"
                           @click="toggleUnlimited(u)">
                     {{ u.role === 'unlimited' ? '恢复普通' : '设为免限' }}
                   </button>
-                  <button type="button" :disabled="Boolean(busyKey)"
+                  <button type="button" :disabled="Boolean(busyKey) || confirming"
                           class="min-h-8 rounded border border-line-strong px-2 text-fg-secondary hover:border-brand disabled:opacity-50"
                           @click="resetByUsername(u.username)">
                     重置密码
                   </button>
-                  <button type="button" :disabled="Boolean(busyKey)"
+                  <button type="button" :disabled="Boolean(busyKey) || confirming"
                           class="min-h-8 rounded border border-line-strong px-2 text-fg-secondary hover:border-brand disabled:opacity-50"
                           @click="kickUser(u)">
                     踢下线
                   </button>
-                  <button type="button" :disabled="Boolean(busyKey)"
+                  <button type="button" :disabled="Boolean(busyKey) || confirming"
                           class="min-h-8 rounded border px-2 disabled:opacity-50"
                           :class="u.disabled ? 'border-success-border text-success-fg' : 'border-line-subtle text-fg-muted hover:text-danger-fg'"
                           @click="toggleDisabled(u)">

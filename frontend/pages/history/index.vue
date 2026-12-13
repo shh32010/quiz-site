@@ -13,6 +13,7 @@ const api = useApi()
 const ask = useConfirm()
 const toast = useToast()
 const clearing = ref(false)
+const confirming = ref(false)
 const rows = ref<PracticeHistorySession[]>([])
 const resume = ref<PracticeResumeSession | null>(null)
 const total = ref(0)
@@ -30,12 +31,16 @@ const typeTabs = computed(() => TYPE_TABS.map(t => ({
   count: t.value === 0 ? totalAll.value : (typeCounts.value[t.value] ?? 0),
 })))
 
+let loadSeq = 0
+
 async function load(p = page.value) {
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   try {
     const typeQuery = selectedType.value ? `&type=${selectedType.value}` : ''
     const r = await api.get<PracticeHistoryListResponse>(`/api/practice/history?page=${p}&size=${size}${typeQuery}`)
+    if (seq !== loadSeq) return
     rows.value = r.rows ?? []
     total.value = r.total ?? 0
     totalAll.value = r.totalAll ?? r.total ?? 0
@@ -43,9 +48,10 @@ async function load(p = page.value) {
     typeCounts.value = Object.fromEntries(
       (r.typeCounts ?? []).map(x => [Number(x.type), Number(x.count)]))
   } catch (e: unknown) {
+    if (seq !== loadSeq) return
     error.value = e instanceof Error ? e.message : '加载失败'
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -56,15 +62,24 @@ function switchType(t: number) {
 }
 
 async function clearHistory() {
-  if (clearing.value) return
-  if (!(await ask({
-    title: '清空做题历史与进度',
-    message: '会从你的历史、进度和错题本中移除全部做题会话、答题记录与错题进度，总进度、章节进度会归零。底层记录会保留归档，不再展示；收藏不受影响。',
-    confirmText: '确认清空',
-    cancelText: '保留',
-    danger: true,
-  }))) return
+  if (clearing.value || confirming.value) return
+  confirming.value = true
+  let ok = false
+  try {
+    ok = await ask({
+      title: '清空做题历史与进度',
+      message: '会从你的历史、进度和错题本中移除全部做题会话、答题记录与错题进度，总进度、章节进度会归零。底层记录会保留归档，不再展示；收藏不受影响。',
+      confirmText: '确认清空',
+      cancelText: '保留',
+      danger: true,
+    })
+  } finally {
+    confirming.value = false
+  }
+  if (!ok) return
   clearing.value = true
+  loadSeq += 1
+  loading.value = false
   try {
     await api.del('/api/practice/history')
     useUserMarks().clearMarks()
@@ -99,7 +114,7 @@ onMounted(async () => {
       <template #actions>
         <NuxtLink to="/report" class="text-sm text-brand hover:underline">学习报告 →</NuxtLink>
         <UiButton v-if="!loading && (totalAll > 0 || resume)" variant="danger-outline" size="sm"
-                  :loading="clearing" @click="clearHistory">清空历史与进度</UiButton>
+                  :loading="clearing" :disabled="clearing || confirming" @click="clearHistory">清空历史与进度</UiButton>
       </template>
     </UiPageHeader>
 

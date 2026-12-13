@@ -63,10 +63,10 @@ class GuestControllerTest {
     }
 
     private static void stubJudge(JdbcTemplate jdbc) {
+        when(jdbc.queryForList(contains("from t_question where id = ?"), anyInt()))
+                .thenReturn(List.of(java.util.Collections.singletonMap("qc_grade", "good")));
         when(jdbc.queryForObject(eq("select judge_answer(?, ?)::text"), eq(String.class), anyInt(), anyString()))
                 .thenReturn("{\"is_correct\":true,\"score_got\":2,\"max_score\":2,\"correct\":\"A\",\"analysis\":\"解析\"}");
-        when(jdbc.queryForObject(eq("select qc_grade from t_question where id = ?"), eq(String.class), anyInt()))
-                .thenReturn("good");
     }
 
     @Test
@@ -76,6 +76,7 @@ class GuestControllerTest {
         AtomicInteger luaCalls = new AtomicInteger(0);
         StringRedisTemplate redis = scriptableSetRedis(luaCalls);
         HttpServletRequest req = mock(HttpServletRequest.class);
+        when(req.getRemoteAddr()).thenReturn("127.0.0.1");
         when(req.getHeader("X-Real-IP")).thenReturn("203.0.113.10");
 
         GuestController controller = new GuestController(jdbc, new ObjectMapper(), redis);
@@ -150,6 +151,7 @@ class GuestControllerTest {
         when(redis.execute(any(RedisScript.class), anyList(), any(), any(), any()))
                 .thenThrow(new RuntimeException("redis down"));
         HttpServletRequest req = mock(HttpServletRequest.class);
+        when(req.getRemoteAddr()).thenReturn("127.0.0.1");
         when(req.getHeader("X-Real-IP")).thenReturn("198.51.100.8");
 
         GuestController controller = new GuestController(jdbc, new ObjectMapper(), redis);
@@ -213,5 +215,77 @@ class GuestControllerTest {
         } finally {
             org.springframework.security.core.context.SecurityContextHolder.clearContext();
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void localFallbackCapacityOverflowDoesNotClearBlockedIpQuota() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        stubJudge(jdbc);
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        when(redis.execute(any(RedisScript.class), anyList(), any(), any(), any()))
+                .thenThrow(new RuntimeException("redis down"));
+
+        GuestController controller = new GuestController(jdbc, new ObjectMapper(), redis, 5);
+        HttpServletRequest blockedIpReq = mock(HttpServletRequest.class);
+        when(blockedIpReq.getRemoteAddr()).thenReturn("127.0.0.1");
+        when(blockedIpReq.getHeader("X-Real-IP")).thenReturn("198.51.100.77");
+
+        for (int qid = 1; qid <= 20; qid++) {
+            assertThat(controller.answer(null, new GuestController.Req(qid, "A"), blockedIpReq).getStatusCode())
+                    .isEqualTo(HttpStatus.OK);
+        }
+        assertThat(controller.answer(null, new GuestController.Req(21, "A"), blockedIpReq).getStatusCode())
+                .isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+
+        // 大量其他 IP 刷题触发本地降级容量上限，绝不能重置已封顶 IP 的 20 题额度
+        for (int i = 1; i <= 12; i++) {
+            HttpServletRequest otherReq = mock(HttpServletRequest.class);
+            when(otherReq.getRemoteAddr()).thenReturn("127.0.0.1");
+            when(otherReq.getHeader("X-Real-IP")).thenReturn("203.0.113." + i);
+            assertThat(controller.answer(null, new GuestController.Req(1, "A"), otherReq).getStatusCode())
+                    .isEqualTo(HttpStatus.OK);
+        }
+
+        assertThat(controller.answer(null, new GuestController.Req(22, "A"), blockedIpReq).getStatusCode())
+                .isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+    }
+
+    @Test
+    void sharesDaily200LimitWithPracticeAndRejectsBlankOrMissingQuestions() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        stubJudge(jdbc);
+        AtomicInteger luaCalls = new AtomicInteger(0);
+        StringRedisTemplate redis = scriptableSetRedis(luaCalls);
+        HttpServletRequest req = mock(HttpServletRequest.class);
+        UUID uid = UUID.randomUUID();
+        when(jdbc.queryForList(eq("select role from profiles where id = ?"), eq(uid)))
+                .thenReturn(List.of(Map.of("role", "user")));
+
+        GuestController controller = new GuestController(jdbc, new ObjectMapper(), redis);
+
+        // 1) 空白答案拒绝且不触发判分与扣额
+        assertThatThrownBy(() -> controller.answer(null, new GuestController.Req(1, "   "), req))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("请先作答");
+        verify(jdbc, never()).queryForObject(eq("select judge_answer(?, ?)::text"), eq(String.class), anyInt(), anyString());
+
+        // 2) 不存在或已下架题拒绝且不扣额
+        when(jdbc.queryForList(contains("from t_question where id = ?"), eq(999999))).thenReturn(List.of());
+        assertThatThrownBy(() -> controller.answer(null, new GuestController.Req(999999, "A"), req))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("不存在或已下架");
+        assertThat(luaCalls.get()).isEqualTo(0);
+
+        // 3) 正式刷题今日已做 195 题时，随堂自测与正式刷题共用 200 上限：仅剩 5 题额度
+        when(jdbc.queryForObject(contains("from practice_answer"), eq(Integer.class), eq(uid), anyInt()))
+                .thenReturn(195);
+        for (int qid = 1; qid <= 5; qid++) {
+            assertThat(controller.answer(uid, new GuestController.Req(qid, "A"), req).getStatusCode())
+                    .isEqualTo(HttpStatus.OK);
+        }
+        ResponseEntity<?> sixth = controller.answer(uid, new GuestController.Req(6, "A"), req);
+        assertThat(sixth.getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+        assertThat(String.valueOf(sixth.getBody())).contains("200 题上限");
     }
 }

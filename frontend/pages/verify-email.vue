@@ -1,6 +1,11 @@
 <script setup lang="ts">
 // 邮箱归属验证落地页：/verify-email?token=...
-useHead({ title: '邮箱验证' })
+import { scrubLocationQueryParam } from '~/utils/url'
+
+useHead({
+  title: '邮箱验证',
+  meta: [{ name: 'referrer', content: 'no-referrer' }],
+})
 
 const route = useRoute()
 const api = useApi()
@@ -9,6 +14,8 @@ const message = ref('')
 
 onMounted(async () => {
   const token = String(route.query.token ?? '').trim()
+  // 提取验证令牌后立即擦除 URL query，防止随 Referer 或历史记录外泄
+  scrubLocationQueryParam('token')
   if (!token) {
     status.value = 'error'
     message.value = '验证链接缺少令牌，请从邮件中重新打开。'

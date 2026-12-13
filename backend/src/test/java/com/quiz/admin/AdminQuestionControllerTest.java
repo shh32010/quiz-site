@@ -129,4 +129,21 @@ class AdminQuestionControllerTest {
         verify(jdbc).update(contains("insert into admin_audit_log"),
                 eq(adminId), eq("cache.ai_question_evict"), eq("question"), eq("335001"), anyString(), any(), any());
     }
+
+    @Test
+    void manualEvictCacheFailsWithoutWritingFakeAuditWhenRedisFails() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        CacheManager cacheManager = mock(CacheManager.class);
+        Cache brokenCache = mock(Cache.class);
+        doThrow(new RuntimeException("redis down")).when(brokenCache).clear();
+        when(cacheManager.getCache("chapterTree")).thenReturn(brokenCache);
+        AdminAuditService audit = mock(AdminAuditService.class);
+        UUID adminId = UUID.randomUUID();
+
+        AdminQuestionController controller = new AdminQuestionController(jdbc, new ObjectMapper(), cacheManager, null, audit);
+        assertThatThrownBy(() -> controller.evictCache(adminId, new AdminQuestionController.CacheEvictReq("all")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("chapterTree");
+        verifyNoInteractions(audit);
+    }
 }

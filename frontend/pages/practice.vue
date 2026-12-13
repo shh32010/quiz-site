@@ -5,6 +5,8 @@
 import { MODE_LABEL, TYPE_LABEL } from '~/utils/constants'
 import { resolveKnowledgeHref } from '~/utils/question'
 import { hasActiveOverlay } from '~/composables/useOverlayScrollLock'
+import { safeRedirect } from '~/utils/auth'
+import { isPositiveIntParam } from '~/utils/route'
 import {
   derivePracticeTimerState,
   formatPracticeTimerText,
@@ -241,9 +243,13 @@ async function syncTimerTick(st: any, elapsedSinceSyncSec: number): Promise<bool
     // 若当前正在提交某题，保留定时器待下一次 tick 自动交卷，避免自动交卷被 submitting 锁静默跳过
     if (submitting.value) return false
     clearTimer()
-    notice.value = '时间到，已自动交卷'
-    await finishSession()
-    return true
+    const ok = await finishSession()
+    if (ok) {
+      notice.value = '时间到，已自动交卷'
+      return true
+    }
+    notice.value = '时间已到，自动交卷失败，请点击交卷重试'
+    return false
   }
   if (state.isOvertime) {
     triggerOvertimeReminder()
@@ -253,10 +259,11 @@ async function syncTimerTick(st: any, elapsedSinceSyncSec: number): Promise<bool
   return false
 }
 
-async function loadStatus(): Promise<boolean> {
-  if (!sessionId.value) return false
+async function loadStatus(expectedSeq = startSeq): Promise<boolean> {
+  if (!sessionId.value || disposed || expectedSeq !== startSeq) return false
   try {
     const st = await api.get<any>(`/api/practice/${sessionId.value}/status`)
+    if (disposed || expectedSeq !== startSeq) return true
     mode.value = st.mode || mode.value
     if (st.finished) {
       // 已交卷会话不要重新拉题，直接去历史明细复盘
@@ -267,10 +274,10 @@ async function loadStatus(): Promise<boolean> {
     if (await syncTimerTick(st, 0)) {
       return true
     }
-    if (!disposed && Number(st.limitSec || 0) > 0) {
+    if (!disposed && expectedSeq === startSeq && Number(st.limitSec || 0) > 0) {
       clearTimer()
       timer = setInterval(async () => {
-        if (disposed || finished.value) {
+        if (disposed || expectedSeq !== startSeq || finished.value) {
           clearTimer()
           return
         }
@@ -297,12 +304,55 @@ async function loadReview(qid: number) {
   } catch { /* 保留反馈卡，解析可为空 */ }
 }
 
+let startSeq = 0
+let mounted = false
+
+function resetSessionState() {
+  clearTimer()
+  clearAdvance()
+  sessionId.value = null
+  guest.value = false
+  guestRows.value = []
+  guestIdx.value = 0
+  guestState.value = {}
+  question.value = null
+  total.value = 0
+  resetAnswer()
+  finished.value = null
+  loading.value = true
+  error.value = ''
+  quotaExceeded.value = false
+  quotaApplyOpen.value = false
+  notice.value = ''
+  submitting.value = false
+  navigating.value = false
+  favorited.value = false
+  relatedKps.value = []
+  timerLimitSec.value = 0
+  remain.value = -1
+  overtimeSec.value = 0
+  isOvertime.value = false
+  overtimeNotice.value = ''
+  overtimeAlerted = false
+  sheetOpen.value = false
+  finishOpen.value = false
+  helpOpen.value = false
+  guestSaveOpen.value = false
+  sheet.value = { total: 0, answered: 0, remaining: 0, rows: [] }
+  finishInfo.value = { unanswered: 0, firstUnanswered: 1 }
+}
+
 async function start() {
+  const seq = ++startSeq
+  resetSessionState()
   const qmode = String(route.query.mode || 'chapter')
   const target = String(route.query.target || '')
   const type = Number(route.query.type) || 0
   mode.value = qmode
   try {
+    if (route.query.session !== undefined && !isPositiveIntParam(route.query.session)) {
+      throw new Error('无效的练习会话编号')
+    }
     if (route.query.session && !api.hasToken()) throw new Error('请先登录后继续练习')
     if (qmode === 'wrong' && !api.hasToken()) throw new Error('错题复习需要登录')
 
@@ -316,6 +366,7 @@ async function start() {
       const guestSize = qmode === 'paper' ? 200 : 20
       const typeQuery = type ? `&type=${type}` : ''
       const r = await api.get<any>(`/api/questions?${qs}&size=${guestSize}${typeQuery}`)
+      if (disposed || seq !== startSeq) return
       guestRows.value = r.rows ?? []
       if (!guestRows.value.length) throw new Error('该范围下没有题目')
       total.value = guestRows.value.length
@@ -325,9 +376,11 @@ async function start() {
 
     if (route.query.session) {
       sessionId.value = Number(route.query.session)
-      if (await loadStatus()) return
+      if (await loadStatus(seq)) return
+      if (disposed || seq !== startSeq) return
       await loadSheet()
-      await loadNextInitial()
+      if (disposed || seq !== startSeq) return
+      await loadNextInitial(seq)
       return
     }
 
@@ -339,26 +392,33 @@ async function start() {
     const r = await api.post<any>('/api/practice/start', {
       mode: qmode, target, limit, ...(type ? { type } : {}),
     })
+    if (disposed || seq !== startSeq) return
     sessionId.value = r.sessionId
     total.value = r.count
-    if (await loadStatus()) return
+    if (await loadStatus(seq)) return
+    if (disposed || seq !== startSeq) return
     await loadSheet()
-    await loadNextInitial()
+    if (disposed || seq !== startSeq) return
+    await loadNextInitial(seq)
   } catch (e: any) {
+    if (disposed || seq !== startSeq) return
     error.value = e.message ?? '加载失败'
   } finally {
-    loading.value = false
+    if (seq === startSeq) loading.value = false
   }
 }
 
-async function loadNextInitial() {
-  if (!sessionId.value) return
+async function loadNextInitial(expectedSeq = startSeq) {
+  if (!sessionId.value || disposed || expectedSeq !== startSeq) return
   const r = await api.get<any>(`/api/practice/${sessionId.value}/next`)
+  if (disposed || expectedSeq !== startSeq) return
   if (r.kind === 'done') {
     // 全部答完但还没交卷：回到第 1 题让用户复盘，并打开答题卡，而不是只弹交卷框
     await loadSheet()
+    if (disposed || expectedSeq !== startSeq) return
     if ((sheet.value.rows ?? []).length) {
       await navigate(1)
+      if (disposed || expectedSeq !== startSeq) return
       sheetOpen.value = true
     } else {
       await requestFinish()
@@ -424,8 +484,8 @@ function finishGuest() {
   question.value = null
 }
 
-async function finishSession() {
-  if (!sessionId.value || submitting.value || finished.value) return
+async function finishSession(): Promise<boolean> {
+  if (!sessionId.value || submitting.value || finished.value) return false
   submitting.value = true
   try {
     finished.value = await api.post(`/api/practice/${sessionId.value}/finish`, {})
@@ -440,8 +500,10 @@ async function finishSession() {
     isOvertime.value = false
     clearTimer()
     clearAdvance()
+    return true
   } catch (e: any) {
     error.value = e.message ?? '交卷失败，请重试'
+    return false
   } finally {
     submitting.value = false
   }
@@ -569,14 +631,13 @@ function showGuestSavePrompt() {
 }
 
 function leavePractice() {
-  // 从知识点阅读器进入时，练完回到原节/原知识点锚点
-  const returnTo = String(route.query.return || '')
-  if (returnTo.startsWith('/knowledge/section/') && !returnTo.includes('\\')) {
+  // 从知识点阅读器进入时，练完优先回到原节/原知识点锚点，并统一经 safeRedirect 过滤
+  const returnTo = safeRedirect(route.query.return)
+  if (returnTo.startsWith('/knowledge/section/')) {
     router.push(returnTo)
     return
   }
-  const from = String(route.query.from || '')
-  router.push(from.startsWith('/') && !from.startsWith('//') && !from.includes('\\') ? from : '/')
+  router.push(safeRedirect(route.query.from))
 }
 
 function exit() {
@@ -678,7 +739,14 @@ usePracticeKeys({
   onCancelAdvance: clearAdvance,
 })
 
+watch(() => route.fullPath, (next, prev) => {
+  if (!mounted || route.path !== '/practice') return
+  if (next.split('#')[0] === prev?.split('#')[0]) return
+  start()
+})
+
 onMounted(() => {
+  mounted = true
   try { guestSavePrompted.value = sessionStorage.getItem('quiz_guest_save_prompted') === '1' } catch { /* 忽略 */ }
   window.addEventListener('pointerdown', clearAdvance)
   start()

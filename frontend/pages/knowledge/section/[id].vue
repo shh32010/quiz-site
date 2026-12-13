@@ -58,11 +58,11 @@ const [{ data: tree }, { data: payload, error: loadError }] = await Promise.all(
 const section = computed<KnowledgeSectionMeta | null>(() => payload.value?.section ?? null)
 const entries = computed<KbEntry[]>(() => payload.value?.entries ?? [])
 const kps = computed<KnowledgeLegacyKp[]>(() => payload.value?.kps ?? [])
-const ssrStatus = resolveSsrResourceStatus(Boolean(section.value), loadError.value)
+const ssrStatus = computed(() => resolveSsrResourceStatus(Boolean(section.value), loadError.value))
 
-if (import.meta.server && ssrStatus) {
+if (import.meta.server && ssrStatus.value) {
   const event = useRequestEvent()
-  if (event) setResponseStatus(event, ssrStatus)
+  if (event) setResponseStatus(event, ssrStatus.value)
 }
 
 const flat = computed(() => flattenSections(tree.value ?? []))
@@ -242,8 +242,12 @@ async function loadPreferences() {
   } catch { /* 忽略 */ }
 
   if (api.hasToken()) {
+    const { authSeq } = useAuth()
+    const seq = authSeq.value
     try {
       const remote = await api.get<KnowledgeProgressResponse>('/api/knowledge/progress')
+      // 若等待接口返回期间发生登出或账号切换，丢弃过期结果避免回写本地缓存
+      if (authSeq.value !== seq || !api.hasToken()) return
       const rows = Array.isArray(remote?.rows) ? remote.rows : []
       // 已登录以服务端进度记录为权威源，确保另一端取消「已学」也能同步生效
       const merged = new Set(learnedSections.value)

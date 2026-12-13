@@ -17,7 +17,7 @@ select f.question_id,
  order by reports desc, last_report desc
  limit 50;
 
--- 2. 近 30 天“有效作答 >= 10 次且错误率 >= 85%”的题（排除已软删作答记录）
+-- 2. 近 30 天“有效作答 >= 10 次且错误率 >= 85%”的题（仅统计审核通过且未软删的活跃题目与作答）
 select a.question_id,
        count(*) as attempts,
        count(*) filter (where not a.is_correct) as wrong,
@@ -29,6 +29,7 @@ select a.question_id,
  where a.answered_at >= now() - interval '30 days'
    and a.deleted_at is null
    and not q.deleted
+   and q.review_status = 'ok'
  group by a.question_id
 having count(*) >= 10
    and count(*) filter (where not a.is_correct)::numeric / count(*) >= 0.85

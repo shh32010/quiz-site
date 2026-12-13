@@ -59,6 +59,8 @@ class AdminPasswordResetControllerTest {
 
         when(jdbc.queryForList(contains("from profiles where lower(username)"), eq("student1")))
                 .thenReturn(List.of(Map.of("id", targetId, "username", "student1", "role", "user")));
+        when(jdbc.update(contains("update profiles set password_hash"), eq("hashed-temp"), eq(targetId)))
+                .thenReturn(1);
         when(encoder.encode(anyString())).thenReturn("hashed-temp");
 
         AdminPasswordResetController controller = new AdminPasswordResetController(jdbc, encoder, syncTx());
@@ -142,16 +144,18 @@ class AdminPasswordResetControllerTest {
         // 1) reset 与 resetRequest 的审计必须落在 tx.execute 内部，且审计失败时直接抛出回滚
         when(jdbc.queryForList(contains("from profiles where lower(username)"), eq("student1")))
                 .thenReturn(List.of(Map.of("id", targetId, "username", "student1", "role", "user")));
+        when(jdbc.update(contains("update profiles set password_hash"), eq("hashed-temp"), eq(targetId)))
+                .thenReturn(1);
         when(encoder.encode(anyString())).thenReturn("hashed-temp");
         doThrow(new DataAccessResourceFailureException("audit table down"))
-                .when(audit).record(eq(adminId), eq("pwd.reset"), eq("user"), eq("student1"), anyString(), isNull(), isNull());
+                .when(audit).record(eq(adminId), eq("pwd.reset"), eq("user"), eq(targetId.toString()), anyString(), isNull(), isNull());
 
         AdminPasswordResetController controller = new AdminPasswordResetController(jdbc, encoder, tx, audit);
         assertThatThrownBy(() -> controller.reset(adminId, new AdminPasswordResetController.ResetReq("student1")))
                 .isInstanceOf(DataAccessResourceFailureException.class);
         InOrder inOrder = inOrder(tx, audit);
         inOrder.verify(tx).execute(any());
-        inOrder.verify(audit).record(eq(adminId), eq("pwd.reset"), eq("user"), eq("student1"), anyString(), isNull(), isNull());
+        inOrder.verify(audit).record(eq(adminId), eq("pwd.reset"), eq("user"), eq(targetId.toString()), anyString(), isNull(), isNull());
 
         // 2) 工单目标不存在自动驳回时，应写入 pwd.reject 审计留痕
         reset(jdbc, audit);
@@ -165,5 +169,24 @@ class AdminPasswordResetControllerTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("用户不存在");
         verify(audit).record(eq(adminId), eq("pwd.reject"), eq("reset_request"), eq("30"), anyString(), isNull(), any());
+    }
+
+    @Test
+    void resetForGuardsNonAdminInSqlAndRejectsZeroRowUpdate() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+        UUID adminId = UUID.randomUUID();
+        UUID targetId = UUID.randomUUID();
+
+        when(jdbc.queryForList(contains("from profiles where lower(username)"), eq("race_admin")))
+                .thenReturn(List.of(Map.of("id", targetId, "username", "race_admin", "role", "user")));
+        when(encoder.encode(anyString())).thenReturn("hashed-temp");
+        when(jdbc.update(contains("coalesce(role, 'user') <> 'admin'"), eq("hashed-temp"), eq(targetId)))
+                .thenReturn(0);
+
+        AdminPasswordResetController controller = new AdminPasswordResetController(jdbc, encoder, syncTx());
+        assertThatThrownBy(() -> controller.reset(adminId, new AdminPasswordResetController.ResetReq("race_admin")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("管理员");
     }
 }

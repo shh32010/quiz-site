@@ -3,10 +3,12 @@ function escapeHtml(text: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 function escapeAttr(text: string): string {
-  return escapeHtml(text).replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+  return escapeHtml(text)
 }
 
 function safeCodePoint(code: number): string {
@@ -16,7 +18,7 @@ function safeCodePoint(code: number): string {
 }
 
 /** 解码实体并剥离控制字符后校验 URL 协议白名单，阻断编码/空白伪装的 javascript:/data:/vbscript: XSS */
-function sanitizeUrl(raw: string | null | undefined, fallback: string): string {
+function sanitizeUrl(raw: string | null | undefined, fallback: string, allowMailto = true): string {
   const value = (raw ?? '').trim()
   if (!value) return fallback
   const decoded = value
@@ -31,7 +33,8 @@ function sanitizeUrl(raw: string | null | undefined, fallback: string): string {
   // 允许单斜杠站内路径、锚点、相对路径；禁止正反斜杠协议相对 // 或 \\ 与非白名单 scheme
   if (/^[/\\]{2}/.test(decoded)) return fallback
   if (/^[a-z][a-z0-9+.-]*:/.test(decoded)) {
-    if (!/^(https?:|mailto:)/.test(decoded)) return fallback
+    const allowed = allowMailto ? /^(https?:|mailto:)/ : /^https?:/
+    if (!allowed.test(decoded)) return fallback
   }
   return value
 }
@@ -55,30 +58,90 @@ export function highlightText(text: string, keyword: string): string {
   return out
 }
 
+/** 仅渲染元素内容区的行内反引号代码，禁止用于属性或 URL 上下文 */
+function renderCodeOnly(text: string): string {
+  let out = ''
+  let plain = ''
+  let i = 0
+  while (i < text.length) {
+    if (text[i] === '`') {
+      const end = text.indexOf('`', i + 1)
+      if (end > i + 1) {
+        if (plain) {
+          out += escapeHtml(plain)
+          plain = ''
+        }
+        out += `<code>${escapeHtml(text.slice(i + 1, end))}</code>`
+        i = end + 1
+        continue
+      }
+    }
+    plain += text[i]
+    i += 1
+  }
+  if (plain) out += escapeHtml(plain)
+  return out
+}
+
+/** 单遍从左到右扫描行内 Markdown，不使用占位符二次替换，阻断代码标记注入属性/URL */
 function renderInlineSafe(line: string): string {
-  const codeTokens: string[] = []
-  let out = line.replace(/`([^`\n]+)`/g, (_, code) => {
-    const idx = codeTokens.push(`<code>${escapeHtml(code)}</code>`) - 1
-    return `\u0000CODE_${idx}\u0000`
-  })
-  const mediaTokens: string[] = []
-  out = out.replace(/!\[([^\]]*)\]\(([^)]*)\)/g, (_, alt, rawHref) => {
-    const safeSrc = sanitizeUrl(rawHref, '')
-    const rendered = safeSrc
-      ? `<img src="${escapeAttr(safeSrc)}" alt="${escapeAttr(alt ?? '')}">`
-      : escapeHtml(alt ?? '')
-    const idx = mediaTokens.push(rendered) - 1
-    return `\u0000MEDIA_${idx}\u0000`
-  })
-  out = out.replace(/\[([^\]]+)\]\(([^)]*)\)/g, (_, label, rawHref) => {
-    const safeHref = sanitizeUrl(rawHref, '#')
-    const rendered = `<a href="${escapeAttr(safeHref)}">${escapeHtml(label)}</a>`
-    const idx = mediaTokens.push(rendered) - 1
-    return `\u0000MEDIA_${idx}\u0000`
-  })
-  out = escapeHtml(out)
-  out = out.replace(/\u0000MEDIA_(\d+)\u0000/g, (_, i) => mediaTokens[Number(i)] ?? '')
-  out = out.replace(/\u0000CODE_(\d+)\u0000/g, (_, i) => codeTokens[Number(i)] ?? '')
+  const src = (line ?? '').replace(/\u0000/g, '')
+  let out = ''
+  let plain = ''
+  let i = 0
+
+  const flushPlain = () => {
+    if (plain) {
+      out += escapeHtml(plain)
+      plain = ''
+    }
+  }
+
+  while (i < src.length) {
+    const ch = src[i]
+    if (ch === '`') {
+      const end = src.indexOf('`', i + 1)
+      if (end > i + 1) {
+        flushPlain()
+        out += `<code>${escapeHtml(src.slice(i + 1, end))}</code>`
+        i = end + 1
+        continue
+      }
+    } else if (ch === '!' && src[i + 1] === '[') {
+      const closeBracket = src.indexOf(']', i + 2)
+      if (closeBracket >= i + 2 && src[closeBracket + 1] === '(') {
+        const closeParen = src.indexOf(')', closeBracket + 2)
+        if (closeParen !== -1) {
+          flushPlain()
+          const alt = src.slice(i + 2, closeBracket)
+          const rawHref = src.slice(closeBracket + 2, closeParen)
+          const safeSrc = sanitizeUrl(rawHref, '', false)
+          out += safeSrc
+            ? `<img src="${escapeAttr(safeSrc)}" alt="${escapeAttr(alt)}">`
+            : escapeHtml(alt)
+          i = closeParen + 1
+          continue
+        }
+      }
+    } else if (ch === '[') {
+      const closeBracket = src.indexOf(']', i + 1)
+      if (closeBracket > i + 1 && src[closeBracket + 1] === '(') {
+        const closeParen = src.indexOf(')', closeBracket + 2)
+        if (closeParen !== -1) {
+          flushPlain()
+          const label = src.slice(i + 1, closeBracket)
+          const rawHref = src.slice(closeBracket + 2, closeParen)
+          const safeHref = sanitizeUrl(rawHref, '#', true)
+          out += `<a href="${escapeAttr(safeHref)}">${renderCodeOnly(label)}</a>`
+          i = closeParen + 1
+          continue
+        }
+      }
+    }
+    plain += ch
+    i += 1
+  }
+  flushPlain()
   return out
 }
 

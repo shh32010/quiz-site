@@ -22,16 +22,16 @@ public class AiController {
     }
 
     @PostMapping("/explain")
-    public Map<String, Object> explain(@AuthenticationPrincipal UUID uid, @RequestBody Req req) {
-        if (req.questionId() == null) {
+    public Map<String, Object> explain(@AuthenticationPrincipal UUID uid, @RequestBody(required = false) Req req) {
+        if (req == null || req.questionId() == null) {
             throw new IllegalArgumentException("questionId 必填");
         }
         return ai.explain(uid, req.questionId(), req.mode());
     }
 
     @PostMapping("/variant")
-    public Map<String, Object> variant(@AuthenticationPrincipal UUID uid, @RequestBody Req req) {
-        if (req.questionId() == null) {
+    public Map<String, Object> variant(@AuthenticationPrincipal UUID uid, @RequestBody(required = false) Req req) {
+        if (req == null || req.questionId() == null) {
             throw new IllegalArgumentException("questionId 必填");
         }
         return ai.variant(uid, req.questionId());
@@ -44,6 +44,7 @@ public class AiController {
 
     @ExceptionHandler(IllegalStateException.class)
     public org.springframework.http.ResponseEntity<Map<String, String>> handle(IllegalStateException e) {
-        return org.springframework.http.ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        String msg = e.getMessage() == null || e.getMessage().isBlank() ? "操作失败" : e.getMessage();
+        return org.springframework.http.ResponseEntity.badRequest().body(Map.of("message", msg));
     }
 }

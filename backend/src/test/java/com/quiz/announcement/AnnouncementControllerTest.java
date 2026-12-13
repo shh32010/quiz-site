@@ -130,4 +130,31 @@ class AnnouncementControllerTest {
         verify(audit).record(eq(adminId), eq("announcement.update"), eq("announcement"), eq("1"), anyString(),
                 argThat(before -> before instanceof Map<?, ?> m && "v1".equals(m.get("version"))), any());
     }
+
+    @Test
+    void updateAnnouncementRefreshesMemoryCacheOnlyAfterTransactionCommits() {
+        when(jdbc.queryForList(contains("from site_announcement")))
+                .thenReturn(List.of(Map.of(
+                        "version", "v1", "title", "旧标题", "subtitle", "", "date", "", "footnote", "",
+                        "itemsJson", "[]", "historyJson", "[]")));
+        assertEquals("v1", controller.getAnnouncement().get("version"));
+
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        try {
+            var payload = new AnnouncementController.AnnouncementUpdateReq(
+                    "v2", "新标题", "", "", "", List.of(), List.of());
+            controller.updateAnnouncement(payload);
+
+            // 提交前内存缓存仍应为旧版 v1
+            assertEquals("v1", controller.getAnnouncement().get("version"));
+
+            // 模拟事务提交后触发 afterCommit 回调，此时缓存切至 v2
+            for (var sync : org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations()) {
+                sync.afterCommit();
+            }
+            assertEquals("v2", controller.getAnnouncement().get("version"));
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
 }

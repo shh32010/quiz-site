@@ -75,4 +75,22 @@ class AdminFeedbackControllerTest {
         assertThat(sqls.get(0)).contains("f.status = 'open'");
         assertThat(sqls.get(1)).contains("f.question_id is null").contains("f.question_id = ?");
     }
+
+    @Test
+    void resolveRejectsAlreadyHandledFeedbackWithoutOverwritingOriginalNote() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        AdminAuditService audit = mock(AdminAuditService.class);
+        UUID adminId = UUID.randomUUID();
+
+        when(jdbc.queryForList(contains("select id, question_id, status from feedback where id = ?"), eq(88L)))
+                .thenReturn(List.of(Map.of("id", 88L, "question_id", 354502, "status", "handled")));
+
+        AdminFeedbackController controller = new AdminFeedbackController(jdbc, audit);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> controller.resolve(adminId, 88L,
+                new AdminFeedbackController.ResolveReq("覆盖备注", "rejected", false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("已处理");
+        verify(jdbc, never()).queryForList(contains("update feedback"), eq(Long.class), any(), any(), any());
+        verifyNoInteractions(audit);
+    }
 }

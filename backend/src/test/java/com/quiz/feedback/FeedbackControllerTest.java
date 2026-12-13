@@ -1,7 +1,11 @@
 package com.quiz.feedback;
 
+import com.quiz.config.ApiExceptionHandler;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.util.List;
 import java.util.Map;
@@ -10,10 +14,15 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * 用户反馈控制器单元测试（验证反馈闭环 /api/feedback/mine）。
+ * 用户反馈控制器单元测试（验证反馈闭环 /api/feedback/mine 与提交通道校验）。
  */
 class FeedbackControllerTest {
 
@@ -39,5 +48,41 @@ class FeedbackControllerTest {
 
         assertThat(res.get("rows")).isEqualTo(fakeRows);
         verify(jdbc).queryForList(anyString(), eq(uid));
+    }
+
+    @Test
+    void submitRejectsBlankOrOversizedContentAndSucceedsForValidPayload() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        FeedbackController controller = new FeedbackController(jdbc);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
+                .setControllerAdvice(new ApiExceptionHandler())
+                .build();
+
+        mvc.perform(post("/api/feedback")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"questionId\":1001,\"type\":\"other\",\"content\":\"   \"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("请填写反馈内容"));
+
+        mvc.perform(post("/api/feedback")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"questionId\":1001,\"type\":\"other\",\"content\":\"" + "a".repeat(2001) + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("反馈内容不能超过 2000 字"));
+
+        verifyNoInteractions(jdbc);
+
+        UUID uid = UUID.randomUUID();
+        when(jdbc.queryForObject(startsWith("select set_config"), eq(String.class), eq(uid.toString()))).thenReturn("");
+        when(jdbc.queryForObject(startsWith("select submit_feedback"), eq(String.class),
+                eq(1001), eq("answer"), eq("标准答案应为 B"), isNull()))
+                .thenReturn("{\"ok\":true,\"id\":55}");
+        when(jdbc.queryForObject(contains("with target as"), eq(Integer.class), eq(1001), eq(1001)))
+                .thenReturn(8);
+
+        Map<String, Object> res = controller.submit(uid, new FeedbackController.Req(1001, "answer", "标准答案应为 B"));
+        assertThat(res.get("ok")).isEqualTo(true);
+        assertThat(res.get("id")).isEqualTo(55);
+        assertThat(res.get("similarCount")).isEqualTo(8);
     }
 }

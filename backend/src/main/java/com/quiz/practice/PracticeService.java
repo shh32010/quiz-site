@@ -112,10 +112,16 @@ public class PracticeService {
                     params.add(root);
                 } else {
                     sql = """
-                            with recursive sub as (
-                              select id from t_chapter where id = ? and not deleted
+                            with recursive sub_raw as (
+                              select id, level, true as is_root,
+                                     exists (select 1 from t_chapter ch where ch.parent_id = t_chapter.id and not ch.deleted) as has_children
+                                from t_chapter where id = ? and not deleted
                               union all
-                              select c.id from t_chapter c join sub s on c.parent_id = s.id where not c.deleted
+                              select c.id, c.level, false as is_root, false as has_children
+                                from t_chapter c join sub_raw s on c.parent_id = s.id where not c.deleted
+                            ),
+                            sub as (
+                              select id from sub_raw where not (is_root and level = 2 and has_children)
                             )
                             select q.id from t_question q join sub on sub.id = q.chapter_id
                              where not q.deleted and q.review_status = 'ok'
@@ -240,11 +246,13 @@ public class PracticeService {
                         select string_agg(trim(coalesce(code, '') || ' ' || name), ' › ' order by depth desc)
                           from anc) as "chapterPath",
                        sq.item_order as "itemOrder",
-                       (select count(*) from session_question x where x.session_id = sq.session_id) as "total",
+                       (select count(*) from session_question x
+                          join t_question qx on qx.id = x.question_id
+                         where x.session_id = sq.session_id and not qx.deleted and qx.review_status = 'ok') as "total",
                        (select count(*) from practice_answer a where a.session_id = sq.session_id and a.deleted_at is null) as "answered"
                   from session_question sq
                   join practice_session ps on ps.id = sq.session_id and ps.finished_at is null and ps.deleted_at is null
-                  join t_question q on q.id = sq.question_id
+                  join t_question q on q.id = sq.question_id and not q.deleted and q.review_status = 'ok'
                   left join t_chapter c on c.id = q.chapter_id
                   left join practice_answer a
                          on a.session_id = sq.session_id and a.question_id = sq.question_id and a.deleted_at is null
@@ -273,7 +281,7 @@ public class PracticeService {
                        a.is_correct as "isCorrect",
                        a.score_got as "scoreGot"
                   from session_question sq
-                  join t_question q on q.id = sq.question_id
+                  join t_question q on q.id = sq.question_id and not q.deleted and q.review_status = 'ok'
                   left join practice_answer a
                          on a.session_id = sq.session_id and a.question_id = sq.question_id and a.deleted_at is null
                  where sq.session_id = ?
@@ -313,26 +321,42 @@ public class PracticeService {
                                               else '随机组卷' end
                          else s.mode
                        end as "targetName",
-                       (select count(*) from session_question x where x.session_id = s.id) as "questionCount",
+                       (select count(*) from session_question x
+                          join t_question qx on qx.id = x.question_id and not qx.deleted and qx.review_status = 'ok'
+                         where x.session_id = s.id) as "questionCount",
                        (select count(*) from practice_answer a where a.session_id = s.id and a.deleted_at is null) as "answeredCount",
-                       (select count(*) from session_question x where x.session_id = s.id
-                          and not exists (select 1 from practice_answer a
-                                           where a.session_id = s.id and a.question_id = x.question_id
-                                             and a.deleted_at is null)) as "remainingCount",
+                       (select count(*) from session_question x
+                          join t_question qx on qx.id = x.question_id and not qx.deleted and qx.review_status = 'ok'
+                         where x.session_id = s.id
+                           and not exists (select 1 from practice_answer a
+                                            where a.session_id = s.id and a.question_id = x.question_id
+                                              and a.deleted_at is null)) as "remainingCount",
                        coalesce(s.elapsed_sec,
                                 extract(epoch from (now() - s.started_at))::int) as "elapsedSec",
-                       coalesce(p.suggest_time, 0) as "limitSec",
-                       case when p.suggest_time is null then -1
-                            else greatest(0, p.suggest_time - extract(epoch from (now() - s.started_at))::int)
+                       coalesce(
+                         case
+                           when s.mode = 'paper' then p.suggest_time
+                           when s.mode = 'random' then case s.target_id when 4 then 6000 when 5 then 3000 end
+                         end, 0) as "limitSec",
+                       case
+                         when s.mode = 'paper' and p.suggest_time is not null then
+                           greatest(0, p.suggest_time - extract(epoch from (now() - s.started_at))::int)
+                         when s.mode = 'random' and s.target_id in (4, 5) then
+                           greatest(0, (case s.target_id when 4 then 6000 else 3000 end) - extract(epoch from (now() - s.started_at))::int)
+                         else -1
                        end as "remainingSec"
                   from practice_session s
                   left join t_exam_paper p on p.id = s.target_id and s.mode = 'paper'
                  where s.user_id = ? and s.finished_at is null and s.deleted_at is null
                    and s.mode <> 'single'
-                   and (select count(*) from session_question x where x.session_id = s.id) > 1
+                   and (select count(*) from session_question x
+                          join t_question qx on qx.id = x.question_id and not qx.deleted and qx.review_status = 'ok'
+                         where x.session_id = s.id) > 1
                    and (select count(*) from practice_answer a where a.session_id = s.id and a.deleted_at is null) > 0
                    and (s.mode <> 'paper' or p.suggest_time is null
                         or extract(epoch from (now() - s.started_at)) < p.suggest_time)
+                   and (s.mode <> 'random' or s.target_id not in (4, 5)
+                        or extract(epoch from (now() - s.started_at)) < (case s.target_id when 4 then 6000 else 3000 end))
                  order by s.started_at desc
                  limit 1
                 """, uid);
@@ -368,12 +392,14 @@ public class PracticeService {
                         select string_agg(trim(coalesce(code, '') || ' ' || name), ' › ' order by depth desc)
                           from anc) as "chapterPath",
                        sq.item_order as "itemOrder",
-                       (select count(*) from session_question x where x.session_id = sq.session_id) as "total",
+                       (select count(*) from session_question x
+                          join t_question qx on qx.id = x.question_id
+                         where x.session_id = sq.session_id and not qx.deleted and qx.review_status = 'ok') as "total",
                        (a.id is not null) as "answered", a.user_answer as "userAnswer",
                        a.is_correct as "isCorrect", a.score_got as "scoreGot"
                   from session_question sq
                   join practice_session ps on ps.id = sq.session_id and ps.finished_at is null and ps.deleted_at is null
-                  join t_question q on q.id = sq.question_id
+                  join t_question q on q.id = sq.question_id and not q.deleted and q.review_status = 'ok'
                   left join t_chapter c on c.id = q.chapter_id
                   left join practice_answer a
                          on a.session_id = sq.session_id and a.question_id = sq.question_id and a.deleted_at is null
@@ -397,16 +423,33 @@ public class PracticeService {
     /** 提交作答并判分；返回 is_correct / score_got / max_score */
     @Transactional
     public Map<String, Object> submit(long sessionId, int questionId, String answer, UUID uid) {
-        // 先校验会话归属与状态，避免跨用户通过不同报错探测他人会话题目（IDOR）
+        // 先校验会话归属、状态与定时考试超时（使用标量子查询避免 LEFT JOIN 与 FOR UPDATE 冲突）
         List<Map<String, Object>> sessions = jdbc.queryForList("""
-                select (finished_at is not null) as finished
-                  from practice_session where id = ? and user_id = ? and deleted_at is null
+                select (s.finished_at is not null) as finished,
+                       s.mode,
+                       case s.mode
+                         when 'paper' then (select p.suggest_time from t_exam_paper p where p.id = s.target_id)
+                         when 'random' then case s.target_id when 4 then 6000 when 5 then 3000 end
+                       end as "limitSec",
+                       extract(epoch from (now() - s.started_at))::int as "elapsedSec"
+                  from practice_session s
+                 where s.id = ? and s.user_id = ? and s.deleted_at is null
+                   for update
                 """, sessionId, uid);
         if (sessions.isEmpty()) {
             throw new IllegalStateException("会话无效");
         }
-        if (Boolean.TRUE.equals(sessions.getFirst().get("finished"))) {
+        Map<String, Object> session = sessions.getFirst();
+        if (Boolean.TRUE.equals(session.get("finished"))) {
             throw new IllegalStateException("会话已结束");
+        }
+        String sessionMode = session.get("mode") == null ? "" : session.get("mode").toString();
+        Integer limitSec = toInt(session.get("limitSec"));
+        Integer elapsedSec = toInt(session.get("elapsedSec"));
+        if (("paper".equals(sessionMode) || "random".equals(sessionMode))
+                && limitSec != null && limitSec > 0
+                && elapsedSec != null && elapsedSec > limitSec + 15) {
+            throw new IllegalStateException("考试已超时，请交卷");
         }
 
         // 只允许提交当前会话内的可练习题，防止借任意 questionId 套取答案解析
@@ -434,9 +477,12 @@ public class PracticeService {
         List<Map<String, Object>> sessions = jdbc.queryForList("""
                 select s.finished_at as "finishedAt", s.score, s.total_score as "totalScore",
                        s.correct_count as "correctCount",
-                       (select count(*) from session_question x where x.session_id = s.id) as "questionCount"
+                       (select count(*) from session_question x
+                          join t_question qx on qx.id = x.question_id
+                         where x.session_id = s.id and not qx.deleted and qx.review_status = 'ok') as "questionCount"
                   from practice_session s
                  where s.id = ? and s.user_id = ? and s.deleted_at is null
+                   for update
                 """, sessionId, uid);
         if (sessions.isEmpty()) {
             throw new IllegalStateException("会话无效");
@@ -457,14 +503,18 @@ public class PracticeService {
                 select coalesce(sum(q.score), 0)
                   from session_question sq
                   join t_question q on q.id = sq.question_id
-                 where sq.session_id = ?
+                 where sq.session_id = ? and not q.deleted and q.review_status = 'ok'
                 """, Integer.class, sessionId);
         String json = jdbc.queryForObject("select finish_session(?, ?)::text",
                 String.class, sessionId, totalScore);
         Map<String, Object> result = readJson(json);
-        // finish_session 返回的是已答题数；这里改成会话总题数，避免“共 1 题”的误导
-        Integer totalQuestions = jdbc.queryForObject(
-                "select count(*) from session_question where session_id = ?", Integer.class, sessionId);
+        // finish_session 返回的是已答题数；这里改成会话有效总题数，避免“共 1 题”或隔离题虚高误导
+        Integer totalQuestions = jdbc.queryForObject("""
+                select count(*)
+                  from session_question sq
+                  join t_question q on q.id = sq.question_id
+                 where sq.session_id = ? and not q.deleted and q.review_status = 'ok'
+                """, Integer.class, sessionId);
         result.put("question_count", totalQuestions == null ? 0 : totalQuestions);
         addPaperInfo(sessionId, result);
         return result;

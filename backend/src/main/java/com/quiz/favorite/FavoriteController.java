@@ -59,11 +59,22 @@ public class FavoriteController {
 
     @PostMapping("/{questionId}")
     public Map<String, Object> add(@AuthenticationPrincipal UUID uid, @PathVariable int questionId) {
-        jdbc.update("""
+        int affected = jdbc.update("""
                 insert into favorite_question (user_id, question_id)
                 select ?, id from t_question where id = ? and not deleted
                 on conflict do nothing
                 """, uid, questionId);
+        if (affected == 0) {
+            Integer existing = jdbc.queryForObject("""
+                    select count(*)
+                      from favorite_question f
+                      join t_question q on q.id = f.question_id
+                     where f.user_id = ? and f.question_id = ? and not q.deleted
+                    """, Integer.class, uid, questionId);
+            if (existing == null || existing == 0) {
+                throw new IllegalArgumentException("题目不存在或已删除");
+            }
+        }
         return Map.of("favorited", true);
     }
 
@@ -75,9 +86,12 @@ public class FavoriteController {
 
     @GetMapping("/{questionId}")
     public Map<String, Object> check(@AuthenticationPrincipal UUID uid, @PathVariable int questionId) {
-        Integer n = jdbc.queryForObject(
-                "select count(*) from favorite_question where user_id = ? and question_id = ?",
-                Integer.class, uid, questionId);
+        Integer n = jdbc.queryForObject("""
+                select count(*)
+                  from favorite_question f
+                  join t_question q on q.id = f.question_id
+                 where f.user_id = ? and f.question_id = ? and not q.deleted
+                """, Integer.class, uid, questionId);
         return Map.of("favorited", n != null && n > 0);
     }
 }

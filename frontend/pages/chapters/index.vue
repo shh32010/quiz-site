@@ -5,10 +5,15 @@ import type { ChapterProgressRow, ChapterTreeNode } from '~/types/quiz'
 
 type Node = ChapterTreeNode
 
-const [{ data: theory }, { data: practical }] = await Promise.all([
+const [{ data: theory, error: theoryError }, { data: practical, error: practicalError }] = await Promise.all([
   useFetch<Node[]>('/api/chapters/tree', { query: { subject: 4 } }),
   useFetch<Node[]>('/api/chapters/tree', { query: { subject: 5 } }),
 ])
+
+if (import.meta.server && (theoryError.value || practicalError.value)) {
+  const event = useRequestEvent()
+  if (event) setResponseStatus(event, 503)
+}
 
 const route = useRoute()
 const api = useApi()
@@ -126,6 +131,10 @@ watch(() => route.query.course, focusFromQuery)
         </button>
       </template>
     </UiPageHeader>
+
+    <p v-if="theoryError || practicalError" class="rounded-lg border border-danger-border bg-danger-bg px-3 py-2 text-sm text-danger-fg">
+      章节目录加载失败，请稍后刷新重试。
+    </p>
 
     <div class="overflow-hidden rounded-xl border border-line-subtle bg-surface-card">
       <h2 class="border-b border-line-subtle px-5 py-3 text-sm font-semibold text-fg-primary">理论题库</h2>

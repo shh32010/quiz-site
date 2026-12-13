@@ -141,7 +141,7 @@ public class PracticeHistoryController {
                        a.is_correct as "isCorrect", a.score_got as "scoreGot",
                        a.answered_at as "answeredAt",
                        q.question_type as "questionType", q.stem, q.score,
-                       q.blank_count as "blankCount", q.correct, q.analysis,
+                       q.blank_count as "blankCount", replace(q.correct, '¦', ' 或 ') as "correct", q.analysis,
                        q.qc_grade as "qcGrade",
                        case when q.has_image then (select substring(tc.content from '/qimg/[A-Za-z0-9._-]+')
                           from t_text_content tc where tc.id = q.info_text_content_id) end as "imageUrl",

@@ -3,6 +3,7 @@ package com.quiz.wrong;
 import com.quiz.favorite.FavoriteController;
 import com.quiz.practice.UserMarksController;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.List;
@@ -10,6 +11,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -79,5 +81,40 @@ class WrongAndFavoritePaginationTest {
 
         assertThat((List<?>) res.get("wrong")).hasSize(1);
         assertThat((List<?>) res.get("favorites")).isEqualTo(List.of(101, 205, 999));
+    }
+
+    @Test
+    void wrongDueAndPendingExcludeQuarantinedPrintFormatsPipesAndFavoriteChecksQuestion() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UUID uid = UUID.randomUUID();
+        ArgumentCaptor<String> wrongSql = ArgumentCaptor.forClass(String.class);
+        when(jdbc.queryForMap(anyString(), any(Object[].class)))
+                .thenReturn(Map.of("total", 0L, "pending", 0L, "unavailable", 0L,
+                        "all", 0L, "due", 0L, "frequent", 0L, "resolved", 0L));
+        when(jdbc.queryForList(anyString(), any(Object[].class))).thenReturn(List.of());
+
+        WrongController wrongController = new WrongController(jdbc);
+        wrongController.list(uid, "due", null, 1, 50);
+        wrongController.print(uid, "pending", null);
+
+        verify(jdbc, times(2)).queryForMap(wrongSql.capture(), eq(uid));
+        assertThat(wrongSql.getAllValues().get(1)).contains("count(*) filter (where not w.resolved and (w.next_review_at is null or w.next_review_at <= now()) and q.review_status = 'ok') as \"due\"");
+        assertThat(wrongSql.getAllValues().get(1)).contains("count(*) filter (where not w.resolved and q.review_status = 'ok') as \"pending\"");
+
+        ArgumentCaptor<String> rowsSql = ArgumentCaptor.forClass(String.class);
+        verify(jdbc, times(3)).queryForList(rowsSql.capture(), any(Object[].class));
+        assertThat(rowsSql.getAllValues().get(1)).contains("and q.review_status = 'ok'");
+        assertThat(rowsSql.getAllValues().get(2)).contains("replace(q.correct, '¦', ' 或 ') as \"correct\"");
+
+        FavoriteController fav = new FavoriteController(jdbc);
+        when(jdbc.update(contains("insert into favorite_question"), eq(uid), eq(999999))).thenReturn(0);
+        assertThatThrownBy(() -> fav.add(uid, 999999))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("题目不存在");
+
+        ArgumentCaptor<String> checkSql = ArgumentCaptor.forClass(String.class);
+        when(jdbc.queryForObject(checkSql.capture(), eq(Integer.class), eq(uid), eq(101))).thenReturn(0);
+        fav.check(uid, 101);
+        assertThat(checkSql.getValue()).contains("join t_question q on q.id = f.question_id").contains("not q.deleted");
     }
 }

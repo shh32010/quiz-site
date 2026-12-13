@@ -57,6 +57,7 @@ async function loadFeedback(targetPage = fbPage.value) {
     if (fbQuery.value.trim()) params.set('q', fbQuery.value.trim())
     const res = await api.get<AdminFeedbackListResponse>(`/api/admin/feedback?${params.toString()}`)
     if (seq !== fbSeq) return
+    expandedQuestionMap.value = {}
     fbRows.value = res.rows ?? []
     fbTotal.value = res.total ?? 0
     fbPage.value = res.page ?? targetPage

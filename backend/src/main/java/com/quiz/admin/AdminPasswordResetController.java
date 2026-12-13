@@ -36,6 +36,8 @@ public class AdminPasswordResetController {
         }
     }
 
+    private record ResetOutcome(String userId, Map<String, Object> body) {}
+
     private static final String ALPHABET =
             "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 
@@ -92,12 +94,13 @@ public class AdminPasswordResetController {
                        set status = 'handled', admin_note = '已按用户名直接重置并发放临时密码', handled_at = now()
                      where lower(username) = lower(?) and status = 'open'
                     """, username);
-            Map<String, Object> out = resetFor(adminId, username, temp, hashedTemp);
+            ResetOutcome out = resetFor(adminId, username, temp, hashedTemp);
             if (audit != null) {
-                audit.record(adminId, "pwd.reset", "user", String.valueOf(out.get("username")),
-                        "按用户名重置「" + out.get("username") + "」密码并生成一次性临时密码", null, null);
+                // target_id 统一记录用户 UUID，与用户管理/封禁审计口径保持一致
+                audit.record(adminId, "pwd.reset", "user", out.userId(),
+                        "按用户名重置「" + out.body().get("username") + "」密码并生成一次性临时密码", null, null);
             }
-            return out;
+            return out.body();
         });
         return res;
     }
@@ -119,12 +122,12 @@ public class AdminPasswordResetController {
                     throw new IllegalArgumentException("申请不存在或已处理");
                 }
                 String username = String.valueOf(claimed.getFirst().get("username"));
-                Map<String, Object> out = resetFor(adminId, username, temp, hashedTemp);
+                ResetOutcome out = resetFor(adminId, username, temp, hashedTemp);
                 if (audit != null) {
                     audit.record(adminId, "pwd.reset", "reset_request", String.valueOf(id),
-                            "处理找回密码工单 #" + id + "（用户：" + out.get("username") + "）", null, null);
+                            "处理找回密码工单 #" + id + "（用户：" + out.body().get("username") + "）", null, null);
                 }
-                return out;
+                return out.body();
             });
         } catch (InvalidResetTargetException e) {
             tx.execute(status -> {
@@ -175,7 +178,7 @@ public class AdminPasswordResetController {
         });
     }
 
-    private Map<String, Object> resetFor(UUID adminId, String username, String temp, String hashedTemp) {
+    private ResetOutcome resetFor(UUID adminId, String username, String temp, String hashedTemp) {
         if (username.length() < 3 || username.length() > 32) {
             throw new InvalidResetTargetException("用户名长度需 3-32 位");
         }
@@ -189,12 +192,17 @@ public class AdminPasswordResetController {
             throw new InvalidResetTargetException("不能通过后台接口重置管理员密码");
         }
         Object targetId = target.get("id");
-        jdbc.update("update profiles set password_hash = ?, token_version = coalesce(token_version, 0) + 1 where id = ?",
+        int updated = jdbc.update(
+                "update profiles set password_hash = ?, token_version = coalesce(token_version, 0) + 1 where id = ? and coalesce(role, 'user') <> 'admin'",
                 hashedTemp, targetId);
+        if (updated != 1) {
+            throw new InvalidResetTargetException("不能通过后台接口重置管理员密码");
+        }
         jdbc.update("update password_reset_token set used_at = now() where profile_id = ? and used_at is null",
                 targetId);
         log.info("管理员 {} 重置用户 {} 密码并作废其旧令牌", adminId, target.get("username"));
-        return Map.of("ok", true, "username", target.get("username"), "password", temp);
+        return new ResetOutcome(String.valueOf(targetId),
+                Map.of("ok", true, "username", target.get("username"), "password", temp));
     }
 
     private String tempPassword() {

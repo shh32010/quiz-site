@@ -2,6 +2,8 @@
  * 匿名访问统计：路由切换时上报页面路径。
  * 尊重 Do Not Track；不读取 IP（由服务端决定不存）；只使用浏览器本地随机访客 ID。
  */
+import { sanitizeTrackerReferrer, shouldTrackVisitPath } from '~/utils/url'
+
 export default defineNuxtPlugin((nuxtApp) => {
   const router = useRouter()
 
@@ -20,9 +22,7 @@ export default defineNuxtPlugin((nuxtApp) => {
   }
 
   function track(path: string) {
-    if (!path.startsWith('/') || path.startsWith('/api/')
-        || path.startsWith('/admin') || path.startsWith('/verify-email')
-        || path.startsWith('/login')) return
+    if (!shouldTrackVisitPath(path)) return
     if (navigator.doNotTrack === '1' || (window as any).doNotTrack === '1') return
     const id = visitorId()
     if (!id) return
@@ -30,7 +30,7 @@ export default defineNuxtPlugin((nuxtApp) => {
     const payload = JSON.stringify({
       path,
       visitorId: id,
-      referrer: document.referrer,
+      referrer: sanitizeTrackerReferrer(document.referrer),
       mobile: window.matchMedia('(max-width: 767px)').matches,
     })
     try {

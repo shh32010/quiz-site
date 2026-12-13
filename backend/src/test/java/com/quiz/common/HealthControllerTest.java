@@ -1,6 +1,8 @@
 package com.quiz.common;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -84,5 +86,29 @@ class HealthControllerTest {
         Map<String, Object> db = (Map<String, Object>) resp.getBody().get("db");
         assertThat(db.get("reachable")).isEqualTo(false);
         assertThat(db).doesNotContainKey("error");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void reportsRedisReachabilityWhileKeeping200OnRedisDegradation() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.queryForObject("select 1", Integer.class)).thenReturn(1);
+        when(jdbc.queryForObject(contains("from t_question"), eq(Integer.class))).thenReturn(100);
+
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        when(redis.execute(any(RedisCallback.class)))
+                .thenReturn("PONG")
+                .thenThrow(new RuntimeException("redis timeout"));
+
+        HealthController controller = new HealthController(jdbc, redis);
+
+        ResponseEntity<Map<String, Object>> okResp = controller.health();
+        assertThat(okResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat((Map<String, Object>) okResp.getBody().get("redis")).containsEntry("reachable", true);
+
+        // Redis 降级时服务本身仍存活，健康检查返回 200 并标记 redis.reachable=false
+        ResponseEntity<Map<String, Object>> degradedResp = controller.health();
+        assertThat(degradedResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat((Map<String, Object>) degradedResp.getBody().get("redis")).containsEntry("reachable", false);
     }
 }

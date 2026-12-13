@@ -105,7 +105,7 @@ BEGIN
     IF p_blank_count IS NOT NULL AND (p_blank_count < 0 OR p_blank_count > 20) THEN
         RAISE EXCEPTION '填空数量必须在 0~20 之间' USING ERRCODE = 'P0001';
     END IF;
-    IF p_question_type = 4 AND coalesce(p_blank_count, 0) > 1
+    IF p_question_type IN (4, 5) AND coalesce(p_blank_count, 0) > 1
        AND v_correct ~ E'[\r\n]' AND position('；' in v_correct) = 0 THEN
         RAISE EXCEPTION '多空填空题标准答案请使用中文分号「；」分隔，而非换行' USING ERRCODE = 'P0001';
     END IF;
@@ -199,39 +199,72 @@ BEGIN
                  AND s.deleted_at IS NULL
           ) affected;
 
+        -- 先按会话 ID 升序锁定全部受影响会话，防止与交卷/答题并发产生脏结算或死锁
+        IF cardinality(v_sessions) > 0 THEN
+            PERFORM 1
+              FROM public.practice_session s
+             WHERE s.id = ANY(v_sessions)
+             ORDER BY s.id
+             FOR UPDATE;
+        END IF;
+
         DELETE FROM public.practice_answer WHERE question_id = p_question_id;
         GET DIAGNOSTICS v_ans_cleared = ROW_COUNT;
 
         DELETE FROM public.wrong_question WHERE question_id = p_question_id;
         GET DIAGNOSTICS v_wrong_cleared = ROW_COUNT;
 
-        DELETE FROM public.session_question sq
-         USING public.practice_session s
-         WHERE sq.session_id = s.id
-           AND sq.question_id = p_question_id
-           AND s.finished_at IS NOT NULL;
+        -- 若题目转入隔离池，必须连同未完结会话中的题位一并清除，避免练习死循环与分母虚高
+        IF v_status = 'quarantined' THEN
+            DELETE FROM public.session_question
+             WHERE question_id = p_question_id;
+        ELSE
+            DELETE FROM public.session_question sq
+             USING public.practice_session s
+             WHERE sq.session_id = s.id
+               AND sq.question_id = p_question_id
+               AND s.finished_at IS NOT NULL;
+        END IF;
 
         IF cardinality(v_sessions) > 0 THEN
             UPDATE public.practice_session s
                SET score = sub.sc,
                    correct_count = sub.cc,
-                   question_count = coalesce(
-                       (SELECT count(*)::integer
-                          FROM public.session_question sq
-                         WHERE sq.session_id = s.id),
-                       0),
-                   total_score = coalesce(
-                       (SELECT sum(q2.score)::integer
-                          FROM public.session_question sq
-                          JOIN public.t_question q2 ON q2.id = sq.question_id
-                         WHERE sq.session_id = s.id),
-                       0)
+                   question_count = CASE
+                       WHEN EXISTS (SELECT 1 FROM public.session_question sq0 WHERE sq0.session_id = s.id) THEN
+                           coalesce((
+                               SELECT count(*)::integer
+                                 FROM public.session_question sq
+                                 JOIN public.t_question q2 ON q2.id = sq.question_id
+                                WHERE sq.session_id = s.id
+                                  AND NOT q2.deleted
+                                  AND q2.review_status = 'ok'
+                           ), 0)
+                       ELSE
+                           sub.ans_cnt
+                   END,
+                   total_score = CASE
+                       WHEN EXISTS (SELECT 1 FROM public.session_question sq0 WHERE sq0.session_id = s.id) THEN
+                           coalesce((
+                               SELECT sum(coalesce(q2.score, 0))::integer
+                                 FROM public.session_question sq
+                                 JOIN public.t_question q2 ON q2.id = sq.question_id
+                                WHERE sq.session_id = s.id
+                                  AND NOT q2.deleted
+                                  AND q2.review_status = 'ok'
+                           ), 0)
+                       ELSE
+                           sub.ans_total_score
+                   END
               FROM (
                    SELECT sid,
                           coalesce(sum(a.score_got), 0)::integer AS sc,
-                          count(a.id) FILTER (WHERE a.is_correct)::integer AS cc
+                          count(a.id) FILTER (WHERE a.is_correct)::integer AS cc,
+                          count(a.id)::integer AS ans_cnt,
+                          coalesce(sum(coalesce(qa.score, 0)), 0)::integer AS ans_total_score
                      FROM unnest(v_sessions) AS sid
                      LEFT JOIN public.practice_answer a ON a.session_id = sid AND a.deleted_at IS NULL
+                     LEFT JOIN public.t_question qa ON qa.id = a.question_id
                     GROUP BY sid
               ) sub
              WHERE s.id = sub.sid
@@ -430,12 +463,19 @@ declare
   v_n int; v_sc int; v_cc int; v_tot int;
 begin
   if v_user is null then raise exception '未登录' using errcode = '28000'; end if;
-  select * into s from practice_session where id = p_session and deleted_at is null;
+  select * into s from practice_session where id = p_session and deleted_at is null for update;
   if not found or s.user_id <> v_user then raise exception '会话无效'; end if;
-  if s.finished_at is not null then raise exception '会话已结束'; end if;
+  if s.finished_at is not null then
+    return jsonb_build_object(
+      'score', coalesce(s.score, 0),
+      'total_score', coalesce(s.total_score, 0),
+      'correct_count', coalesce(s.correct_count, 0),
+      'question_count', coalesce(s.question_count, 0)
+    );
+  end if;
 
-  select count(*), coalesce(sum(a.score_got), 0), count(*) filter (where a.is_correct),
-         coalesce(sum(q.score), 0)
+  select count(*), coalesce(sum(coalesce(a.score_got, 0)), 0), count(*) filter (where a.is_correct),
+         coalesce(sum(coalesce(q.score, 0)), 0)
     into v_n, v_sc, v_cc, v_tot
     from practice_answer a join t_question q on q.id = a.question_id
    where a.session_id = p_session and a.deleted_at is null;
@@ -445,7 +485,7 @@ begin
          total_score = coalesce(p_total_score, v_tot),
          correct_count = v_cc, question_count = v_n,
          elapsed_sec = extract(epoch from (now() - s.started_at))::int
-   where id = p_session;
+   where id = p_session and finished_at is null;
 
   return jsonb_build_object('score', v_sc, 'total_score', coalesce(p_total_score, v_tot),
                             'correct_count', v_cc, 'question_count', v_n);
@@ -518,20 +558,24 @@ CREATE FUNCTION public.get_session_review(p_session bigint) RETURNS TABLE(questi
     LANGUAGE plpgsql STABLE SECURITY DEFINER
     SET search_path TO 'public'
     AS $$
+declare
+  v_user uuid := auth.uid();
 begin
-  if auth.uid() is null then
+  if v_user is null then
     raise exception '未登录' using errcode = '28000';
   end if;
   if not exists (
-    select 1 from practice_session s where s.id = p_session and s.user_id = auth.uid()
+    select 1 from practice_session s
+     where s.id = p_session and s.user_id = v_user and s.deleted_at is null
   ) then
     raise exception '会话无效';
   end if;
   return query
-    select q.id, q.correct, q.analysis
+    select q.id, replace(q.correct, '¦', ' 或 '), q.analysis
     from practice_answer a
     join t_question q on q.id = a.question_id
-    where a.session_id = p_session;
+    where a.session_id = p_session
+      and a.deleted_at is null;
 end $$;
 
 
@@ -575,6 +619,7 @@ CREATE FUNCTION public.judge_answer(p_question integer, p_answer text) RETURNS j
     AS $$
 declare
   q t_question%rowtype;
+  v_qscore integer;
   v_ans text := upper(regexp_replace(coalesce(p_answer, ''), '[^A-Za-z]', '', 'g'));
   v_cor text;
   v_full boolean := false;
@@ -585,11 +630,12 @@ begin
     raise exception '题目不存在或已下架';
   end if;
 
+  v_qscore := coalesce(q.score, 0);
   v_cor := upper(regexp_replace(coalesce(q.correct, ''), '[^A-Za-z]', '', 'g'));
 
   if q.question_type in (1, 3) then
     v_full := (v_ans <> '' and v_ans = v_cor);
-    got := case when v_full then q.score else 0 end;
+    got := case when v_full then v_qscore else 0 end;
   elsif q.question_type = 2 then
     declare
       ans_arr text[] := (select coalesce(array_agg(distinct c order by c), '{}') from unnest(string_to_array(v_ans, null)) c);
@@ -598,9 +644,9 @@ begin
       if coalesce(array_length(ans_arr, 1), 0) = 0 then
         v_full := false; got := 0;
       elsif ans_arr = cor_arr then
-        v_full := true; got := q.score;
+        v_full := true; got := v_qscore;
       elsif ans_arr <@ cor_arr then
-        v_full := false; got := floor(q.score / 2.0);
+        v_full := false; got := floor(v_qscore / 2.0);
       else
         v_full := false; got := 0;
       end if;
@@ -608,15 +654,24 @@ begin
   else
     declare
       cor_parts text[] := string_to_array(coalesce(q.correct, ''), '；');
-      ans_parts text[] := string_to_array(coalesce(p_answer, ''), '；');
       n int := greatest(coalesce(array_length(cor_parts, 1), 1), 1);
+      v_trimmed text := btrim(regexp_replace(coalesce(p_answer, ''), E'\r\n?', E'\n', 'g'), E' \t\r\n');
+      ans_parts text[];
       m int := 0;
     begin
-      -- 用户按行输入时也视作分空（仅在分号分出的数量对不上时启用）
-      if coalesce(array_length(ans_parts, 1), 1) <> n then
-        ans_parts := regexp_split_to_array(coalesce(p_answer, ''), '[；\r\n]+');
+      if n = 1 then
+        ans_parts := array[v_trimmed];
+      else
+        ans_parts := string_to_array(v_trimmed, '；');
+        -- 用户按行输入或用半角分号时分别兼容，并保留中间空行占位
+        if coalesce(array_length(ans_parts, 1), 0) <> n and position(E'\n' in v_trimmed) > 0 then
+          ans_parts := string_to_array(v_trimmed, E'\n');
+        end if;
+        if coalesce(array_length(ans_parts, 1), 0) <> n and position(';' in v_trimmed) > 0 then
+          ans_parts := string_to_array(v_trimmed, ';');
+        end if;
       end if;
-      if coalesce(array_length(ans_parts, 1), 1) = n then
+      if coalesce(array_length(ans_parts, 1), 0) = n then
         for i in 1 .. n loop
           -- 每个空可用 ¦ 分隔多个等价写法，命中任一即算对
           if norm_text(ans_parts[i]) <> '' and exists (
@@ -627,13 +682,13 @@ begin
           end if;
         end loop;
       end if;
-      got := round(greatest(q.score, 0)::numeric * m / n);
+      got := round(greatest(v_qscore, 0)::numeric * m / n);
       v_full := (m = n and m > 0);
     end;
   end if;
 
   return jsonb_build_object(
-    'is_correct', v_full, 'score_got', got, 'max_score', q.score,
+    'is_correct', v_full, 'score_got', got, 'max_score', v_qscore,
     'correct', replace(q.correct, '¦', ' 或 '), 'analysis', q.analysis);
 end $$;
 
@@ -800,24 +855,44 @@ declare
   v_user uuid := auth.uid();
   s practice_session%rowtype;
   q t_question%rowtype;
+  v_qscore integer;
+  v_prev_correct boolean;
+  v_prev_score smallint;
   v_ans text := upper(regexp_replace(coalesce(p_answer, ''), '[^A-Za-z]', '', 'g'));
   v_cor text;
   v_full boolean := false;
   got numeric := 0;
 begin
   if v_user is null then raise exception '未登录' using errcode = '28000'; end if;
-  select * into s from practice_session where id = p_session and deleted_at is null;
+  select * into s from practice_session where id = p_session and deleted_at is null for update;
   if not found or s.user_id <> v_user then raise exception '会话无效'; end if;
   if s.finished_at is not null then raise exception '会话已结束'; end if;
 
   select * into q from t_question where id = p_question and not deleted and review_status = 'ok';
   if not found then raise exception '题目不存在或已下架'; end if;
 
+  v_qscore := coalesce(q.score, 0);
+
+  select a.is_correct, a.score_got
+    into v_prev_correct, v_prev_score
+    from practice_answer a
+   where a.session_id = p_session
+     and a.question_id = p_question
+     and a.deleted_at is null;
+  if found then
+    return jsonb_build_object(
+      'is_correct', coalesce(v_prev_correct, false),
+      'score_got', coalesce(v_prev_score, 0),
+      'max_score', v_qscore,
+      'already_answered', true
+    );
+  end if;
+
   v_cor := upper(regexp_replace(coalesce(q.correct, ''), '[^A-Za-z]', '', 'g'));
 
   if q.question_type in (1, 3) then
     v_full := (v_ans <> '' and v_ans = v_cor);
-    got := case when v_full then q.score else 0 end;
+    got := case when v_full then v_qscore else 0 end;
   elsif q.question_type = 2 then
     declare
       ans_arr text[] := (select coalesce(array_agg(distinct c order by c), '{}') from unnest(string_to_array(v_ans, null)) c);
@@ -826,9 +901,9 @@ begin
       if coalesce(array_length(ans_arr, 1), 0) = 0 then
         v_full := false; got := 0;
       elsif ans_arr = cor_arr then
-        v_full := true; got := q.score;
+        v_full := true; got := v_qscore;
       elsif ans_arr <@ cor_arr then
-        v_full := false; got := floor(q.score / 2.0);
+        v_full := false; got := floor(v_qscore / 2.0);
       else
         v_full := false; got := 0;
       end if;
@@ -836,14 +911,23 @@ begin
   else
     declare
       cor_parts text[] := string_to_array(coalesce(q.correct, ''), '；');
-      ans_parts text[] := string_to_array(coalesce(p_answer, ''), '；');
       n int := greatest(coalesce(array_length(cor_parts, 1), 1), 1);
+      v_trimmed text := btrim(regexp_replace(coalesce(p_answer, ''), E'\r\n?', E'\n', 'g'), E' \t\r\n');
+      ans_parts text[];
       m int := 0;
     begin
-      if coalesce(array_length(ans_parts, 1), 1) <> n then
-        ans_parts := regexp_split_to_array(coalesce(p_answer, ''), '[；\r\n]+');
+      if n = 1 then
+        ans_parts := array[v_trimmed];
+      else
+        ans_parts := string_to_array(v_trimmed, '；');
+        if coalesce(array_length(ans_parts, 1), 0) <> n and position(E'\n' in v_trimmed) > 0 then
+          ans_parts := string_to_array(v_trimmed, E'\n');
+        end if;
+        if coalesce(array_length(ans_parts, 1), 0) <> n and position(';' in v_trimmed) > 0 then
+          ans_parts := string_to_array(v_trimmed, ';');
+        end if;
       end if;
-      if coalesce(array_length(ans_parts, 1), 1) = n then
+      if coalesce(array_length(ans_parts, 1), 0) = n then
         for i in 1 .. n loop
           if norm_text(ans_parts[i]) <> '' and exists (
                select 1 from unnest(string_to_array(cor_parts[i], '¦')) alt
@@ -853,7 +937,7 @@ begin
           end if;
         end loop;
       end if;
-      got := round(greatest(q.score, 0)::numeric * m / n);
+      got := round(greatest(v_qscore, 0)::numeric * m / n);
       v_full := (m = n and m > 0);
     end;
   end if;
@@ -865,7 +949,8 @@ begin
         is_correct = excluded.is_correct,
         score_got = excluded.score_got,
         answered_at = now(),
-        deleted_at = null;
+        deleted_at = null
+  where practice_answer.deleted_at is not null;
 
   if v_full then
     update wrong_question
@@ -888,7 +973,7 @@ begin
           deleted_at = null;
   end if;
 
-  return jsonb_build_object('is_correct', v_full, 'score_got', got, 'max_score', q.score);
+  return jsonb_build_object('is_correct', v_full, 'score_got', got, 'max_score', v_qscore);
 end $$;
 
 
@@ -908,6 +993,15 @@ begin
   if p_type not in ('answer', 'stem', 'option', 'image', 'other') then
     raise exception '反馈类型无效';
   end if;
+  if btrim(coalesce(p_content, '')) = '' then
+    raise exception '反馈内容不能为空';
+  end if;
+  if p_question is not null and not exists (
+    select 1 from public.t_question where id = p_question and not deleted
+  ) then
+    raise exception '题目不存在或已删除';
+  end if;
+  perform pg_advisory_xact_lock(hashtextextended('feedback:' || v_user::text, 0));
   if (select count(*) from feedback where user_id = v_user and created_at > now() - interval '24 hours') >= 20 then
     raise exception '今日反馈次数已达上限（20 条/天）';
   end if;
@@ -2097,6 +2191,27 @@ CREATE INDEX idx_answer_user_q ON public.practice_answer USING btree (user_id, q
 
 
 --
+-- Name: idx_chapter_code; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_chapter_code ON public.t_chapter USING btree (code) WHERE (NOT deleted);
+
+
+--
+-- Name: idx_chapter_parent; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_chapter_parent ON public.t_chapter USING btree (parent_id) WHERE (NOT deleted);
+
+
+--
+-- Name: idx_epq_paper_q_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_epq_paper_q_active ON public.exam_paper_question USING btree (paper_id, question_id, item_order) WHERE is_active;
+
+
+--
 -- Name: idx_epq_q; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -2108,6 +2223,13 @@ CREATE INDEX idx_epq_q ON public.exam_paper_question USING btree (question_id);
 --
 
 CREATE INDEX idx_evt_created_at ON public.email_verification_token USING btree (created_at);
+
+
+--
+-- Name: idx_evt_lower_email_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_evt_lower_email_created ON public.email_verification_token USING btree (lower((email)::text), created_at DESC);
 
 
 --
@@ -2150,13 +2272,6 @@ CREATE INDEX idx_feedback_status ON public.feedback USING btree (status, created
 --
 
 CREATE INDEX idx_kb_entry_search_trgm ON public.kb_entry USING gin (search_text public.gin_trgm_ops);
-
-
---
--- Name: idx_kb_revision_search_trgm; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_kb_revision_search_trgm ON public.kb_revision USING gin (search_text public.gin_trgm_ops);
 
 
 --
@@ -2206,6 +2321,13 @@ CREATE INDEX idx_practice_answer_answered_active ON public.practice_answer USING
 --
 
 CREATE INDEX idx_practice_answer_user_active ON public.practice_answer USING btree (user_id, answered_at DESC) WHERE (deleted_at IS NULL);
+
+
+--
+-- Name: idx_practice_answer_user_q_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_practice_answer_user_q_active ON public.practice_answer USING btree (user_id, question_id) WHERE (deleted_at IS NULL);
 
 
 --
@@ -2272,13 +2394,6 @@ CREATE INDEX idx_pv_visitor_created ON public.page_view USING btree (visitor_id,
 
 
 --
--- Name: idx_q_cat_l1_ok; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_q_cat_l1_ok ON public.t_question USING btree (cat_l1) WHERE ((NOT deleted) AND (review_status = 'ok'::text));
-
-
---
 -- Name: idx_q_cat_l1_type_id_ok; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -2304,13 +2419,6 @@ CREATE INDEX idx_q_cat_l3_ok ON public.t_question USING btree (cat_l3) WHERE ((N
 --
 
 CREATE INDEX idx_q_chapter ON public.t_question USING btree (chapter_id) WHERE (NOT deleted);
-
-
---
--- Name: idx_q_chapter_ok; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_q_chapter_ok ON public.t_question USING btree (chapter_id) WHERE ((NOT deleted) AND (review_status = 'ok'::text));
 
 
 --
@@ -2363,17 +2471,17 @@ CREATE INDEX idx_qkp_kp ON public.t_question_kp USING btree (kp_id);
 
 
 --
--- Name: idx_session_user; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_session_user ON public.practice_session USING btree (user_id, started_at DESC);
-
-
---
 -- Name: idx_sq_question; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_sq_question ON public.session_question USING btree (question_id);
+
+
+--
+-- Name: idx_sq_session_q; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_sq_session_q ON public.session_question USING btree (session_id, question_id);
 
 
 --
@@ -2388,13 +2496,6 @@ CREATE INDEX idx_ukp_user_updated ON public.user_knowledge_progress USING btree 
 --
 
 CREATE INDEX idx_wq_question ON public.wrong_question USING btree (question_id);
-
-
---
--- Name: idx_wrong_review; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_wrong_review ON public.wrong_question USING btree (user_id, resolved, next_review_at);
 
 
 --

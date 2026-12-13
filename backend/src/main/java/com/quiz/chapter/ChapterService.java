@@ -40,19 +40,16 @@ public class ChapterService {
     }
 
     /**
-     * 章节树：subjectId 为空则返回全部学科；questionCount 为子树汇总。
+     * 全量章节树：只按固定 Key 'all' 缓存且空列表不入缓存，防止非法 subject 参数穿透 DB 与 Redis Key 膨胀。
      */
-    @Cacheable(value = "chapterTree", key = "#subjectId == null ? 'all' : #subjectId")
-    public List<ChapterNode> tree(Integer subjectId) {
+    @Cacheable(value = "chapterTree", key = "'all'", unless = "#result == null || #result.isEmpty()")
+    public List<ChapterNode> treeAll() {
         List<Chapter> all = chapterRepo.findByDeletedFalseOrderBySubjectIdAscItemOrderAscIdAsc();
         Map<Integer, Integer> counts = directCounts();
 
         Map<Integer, List<Chapter>> byParent = new LinkedHashMap<>();
         List<Chapter> roots = new ArrayList<>();
         for (Chapter c : all) {
-            if (subjectId != null && !subjectId.equals(c.getSubjectId())) {
-                continue;
-            }
             if (c.getParentId() == null) {
                 roots.add(c);
             } else {
@@ -67,6 +64,21 @@ public class ChapterService {
             out.add(build(root, byParent, counts, true));
         }
         return out;
+    }
+
+    /** 按学科从全量树中内存过滤 */
+    public List<ChapterNode> filterBySubject(List<ChapterNode> all, Integer subjectId) {
+        if (subjectId == null) {
+            return all;
+        }
+        return all.stream()
+                .filter(n -> subjectId.equals(n.subjectId()))
+                .toList();
+    }
+
+    /** 章节树（兼容直接调用）：subjectId 为空则返回全部学科；questionCount 为子树汇总 */
+    public List<ChapterNode> tree(Integer subjectId) {
+        return filterBySubject(treeAll(), subjectId);
     }
 
     /** 虚拟“综合题”节点 id：-100000 - 一级章节 id */
@@ -128,17 +140,19 @@ public class ChapterService {
         if (rootId != null) {
             List<Map<String, Object>> roots = jdbc.queryForList("""
                     select id, subject_id as "subjectId", code, name
-                      from t_chapter where id = ? and not deleted
+                      from t_chapter where id = ? and level = 1 and not deleted
                     """, rootId);
             if (roots.isEmpty()) {
                 return null;
             }
             Map<String, Object> root = roots.get(0);
+            Object rawCode = root.get("code");
+            String safeCode = rawCode == null ? "" : String.valueOf(rawCode);
             return Map.of(
                     "id", id,
                     "subjectId", root.get("subjectId"),
                     "parentId", rootId,
-                    "code", String.valueOf(root.get("code")) + "-综合",
+                    "code", safeCode + "-综合",
                     "name", "综合题（未挂三级）",
                     "level", 3,
                     "virtual", true);

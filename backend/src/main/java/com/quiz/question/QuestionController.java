@@ -43,7 +43,14 @@ public class QuestionController {
                                     @RequestParam(defaultValue = "1") int page,
                                     @RequestParam(defaultValue = "50") int size) {
         int safeSize = Math.min(Math.max(size, 1), 200);
-        int safePage = Math.min(Math.max(page, 1), 100_000);
+        boolean unfiltered = chapter == null
+                && (course == null || course.isBlank())
+                && paper == null
+                && kp == null
+                && id == null;
+        // 无任何筛选条件时限制深分页，防止全库遍历拖库
+        int maxPage = unfiltered ? 10 : 100_000;
+        int safePage = Math.min(Math.max(page, 1), maxPage);
         return questionService.page(chapter, course, paper, kp, id, type, safePage, safeSize);
     }
 

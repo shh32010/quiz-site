@@ -68,8 +68,8 @@ public class WrongController {
         }
         Map<String, Object> statusRow = jdbc.queryForMap("""
                 select count(*) as "all",
-                       count(*) filter (where not w.resolved and (w.next_review_at is null or w.next_review_at <= now())) as "due",
-                       count(*) filter (where not w.resolved) as "pending",
+                       count(*) filter (where not w.resolved and (w.next_review_at is null or w.next_review_at <= now()) and q.review_status = 'ok') as "due",
+                       count(*) filter (where not w.resolved and q.review_status = 'ok') as "pending",
                        count(*) filter (where w.wrong_count >= 2) as "frequent",
                        count(*) filter (where w.resolved) as "resolved"
                   from wrong_question w
@@ -141,7 +141,7 @@ public class WrongController {
                        q.question_type    as "questionType",
                        q.stem,
                        q.option_json      as "optionJson",
-                       q.correct,
+                       replace(q.correct, '¦', ' 或 ') as "correct",
                        q.analysis
                   from wrong_question w
                   join t_question q on q.id = w.question_id
@@ -165,8 +165,8 @@ public class WrongController {
 
     private static String statusFilterSql(String status) {
         return switch (status) {
-            case "due" -> " and not w.resolved and (w.next_review_at is null or w.next_review_at <= now())";
-            case "pending" -> " and not w.resolved";
+            case "due" -> " and not w.resolved and (w.next_review_at is null or w.next_review_at <= now()) and q.review_status = 'ok'";
+            case "pending" -> " and not w.resolved and q.review_status = 'ok'";
             case "frequent" -> " and w.wrong_count >= 2";
             case "resolved" -> " and w.resolved";
             default -> "";

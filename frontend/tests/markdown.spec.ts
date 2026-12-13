@@ -57,6 +57,43 @@ describe('markdown utils', () => {
     expect(safeLink).toContain('href="https://quiz.teacher-wishes.asia/chapters"')
   })
 
+  it('Markdown 渲染阻断反引号逃逸属性、图片 mailto 协议与 NUL 占位符碰撞，同时保留正常行内代码', () => {
+    const parseDom = (html: string) => {
+      const box = document.createElement('div')
+      box.innerHTML = html
+      return box
+    }
+
+    const imgSrcAttack = renderMarkdown('![x](`" onerror="alert(1)`)')
+    expect(imgSrcAttack).not.toContain('onerror="')
+    expect(parseDom(imgSrcAttack).querySelector('img')?.hasAttribute('onerror')).toBe(false)
+
+    const linkHrefAttack = renderMarkdown('[点我](`" onmouseover="alert(1)`)')
+    expect(linkHrefAttack).not.toContain('onmouseover="')
+    expect(parseDom(linkHrefAttack).querySelector('a')?.hasAttribute('onmouseover')).toBe(false)
+
+    const imgAltAttack = renderMarkdown('![`" onload="alert(1)](/qimg/a.png)')
+    expect(imgAltAttack).not.toContain('onload="')
+    expect(parseDom(imgAltAttack).querySelector('img')?.hasAttribute('onload')).toBe(false)
+
+    const mailtoImg = renderMarkdown('![x](mailto:a@b.com)')
+    expect(mailtoImg).not.toContain('<img')
+
+    const nulCollision = renderMarkdown('\u0000MEDIA_0\u0000 \u0000CODE_0\u0000 [官网](https://quiz.teacher-wishes.asia)')
+    expect(nulCollision).not.toContain('\u0000')
+    expect(nulCollision.match(/<a /g)?.length ?? 0).toBe(1)
+
+    // 正常特性回归
+    const normalCode = renderMarkdown('函数 `a < b && "x"` 正常')
+    expect(normalCode).toContain('<code>a &lt; b &amp;&amp; &quot;x&quot;</code>')
+
+    const linkWithCode = renderMarkdown('[`foo`](https://quiz.teacher-wishes.asia)')
+    expect(linkWithCode).toContain('<a href="https://quiz.teacher-wishes.asia"><code>foo</code></a>')
+
+    const normalImg = renderMarkdown('![图1](/qimg/1.png)')
+    expect(normalImg).toContain('<img src="/qimg/1.png" alt="图1">')
+  })
+
   it('代码块里的尖括号只转义一次', () => {
     const html = renderMarkdown('```c\n#include <stdio.h>\n```')
     expect(html).toContain('#include &lt;stdio.h&gt;')

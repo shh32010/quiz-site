@@ -7,9 +7,21 @@ dist/
 .next/
 
 # 环境变量（禁止提交）
-.env
-.env.*
+*.env
 !.env.example
+
+# 密钥、证书与数据库备份产物（禁止提交）
+*.pem
+*.key
+*.p12
+*.jks
+*.dump
+*.dump.sha256
+*.partial
+
+# 本地 AI 代理工作目录
+.opencode/
+.gemini/
 
 # IDE / 系统
 .idea/

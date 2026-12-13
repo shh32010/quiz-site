@@ -24,11 +24,11 @@ const { wrongMap, favMap, refreshMarks } = useUserMarks()
 const markFilter = ref<'all' | 'wrong' | 'fav'>('all')
 const composing = ref(false)
 const composeError = ref('')
-const page = computed(() => Number(route.query.page) || 1)
-const type = computed(() => Number(route.query.type) || 0)
+const page = computed(() => Math.max(1, Math.floor(Number(route.query.page) || 1)))
+const type = computed(() => Math.max(0, Math.floor(Number(route.query.type) || 0)))
 const chapterId = computed(() => Number(route.params.id))
 
-const [{ data }, { data: chapterInfo, error: chapterError }] = await Promise.all([
+const [{ data, error: questionsError }, { data: chapterInfo, error: chapterError }] = await Promise.all([
   useFetch<QuestionListResponse>('/api/questions', {
     query: {
       chapter: chapterId,
@@ -40,10 +40,12 @@ const [{ data }, { data: chapterInfo, error: chapterError }] = await Promise.all
   useFetch<ChapterDetail>(() => `/api/chapters/${chapterId.value}`),
 ])
 
-if (import.meta.server) {
-  const ssrStatus = resolveSsrResourceStatus(Boolean(chapterInfo.value), chapterError.value)
+const ssrStatus = computed(() =>
+  resolveSsrResourceStatus(Boolean(chapterInfo.value), chapterError.value ?? questionsError.value))
+
+if (import.meta.server && ssrStatus.value) {
   const event = useRequestEvent()
-  if (ssrStatus && event) setResponseStatus(event, ssrStatus)
+  if (event) setResponseStatus(event, ssrStatus.value)
 }
 const chapterLevel = computed(() => Number(chapterInfo.value?.level))
 const isPractical = computed(() => Number(chapterInfo.value?.subjectId) === 5)
@@ -147,8 +149,14 @@ async function composeChapter() {
 
 <template>
   <section class="space-y-4">
-    <UiPageHeader :title="chapterTitle" :subtitle="chapterPath || `共 ${data?.total ?? 0} 题`"
-                  back-to="/chapters" back-label="返回章节">
+    <div v-if="!chapterInfo" class="space-y-3 rounded-xl border border-line-subtle bg-surface-card px-5 py-8 text-sm text-fg-secondary">
+      <p>{{ ssrStatus === 503 ? '章节加载暂时失败，请稍后刷新重试。' : '未找到该章节。' }}</p>
+      <NuxtLink to="/chapters" class="inline-flex text-brand hover:underline">← 返回章节</NuxtLink>
+    </div>
+
+    <template v-else>
+      <UiPageHeader :title="chapterTitle" :subtitle="chapterPath || `共 ${data?.total ?? 0} 题`"
+                    back-to="/chapters" back-label="返回章节">
       <template #actions>
         <UiButton v-if="canCompose" variant="secondary" size="md"
                   :loading="composing" :disabled="!(data?.total ?? 0)"
@@ -184,7 +192,10 @@ async function composeChapter() {
       </div>
     </div>
 
-    <ul class="divide-y divide-line-subtle overflow-hidden rounded-xl border border-line-subtle bg-surface-card">
+    <p v-if="questionsError" class="rounded-xl border border-danger-border bg-danger-bg px-5 py-6 text-sm text-danger-fg">
+      题目加载失败，请稍后刷新重试。
+    </p>
+    <ul v-else class="divide-y divide-line-subtle overflow-hidden rounded-xl border border-line-subtle bg-surface-card">
       <li v-for="q in displayRows" :key="q.id">
         <NuxtLink :to="`/practice?mode=single&target=${q.id}&from=${encodeURIComponent(route.fullPath)}`" title="点击做这道题"
                   class="flex min-h-14 items-start gap-3 px-4 py-3 hover:bg-surface-muted">
@@ -203,12 +214,13 @@ async function composeChapter() {
       </li>
     </ul>
 
-    <div v-if="totalPages > 1" class="flex items-center justify-center gap-2 text-sm">
+    <div v-if="!questionsError && totalPages > 1" class="flex items-center justify-center gap-2 text-sm">
       <NuxtLink v-if="page > 1" :to="{ query: { ...route.query, page: page - 1 } }"
                 class="inline-flex min-h-11 items-center rounded-lg border border-line-strong bg-surface-card text-fg-primary outline-none focus:border-brand px-4">上一页</NuxtLink>
       <span class="tabular-nums text-fg-muted">{{ page }} / {{ totalPages }}</span>
       <NuxtLink v-if="page < totalPages" :to="{ query: { ...route.query, page: page + 1 } }"
                 class="inline-flex min-h-11 items-center rounded-lg border border-line-strong bg-surface-card text-fg-primary outline-none focus:border-brand px-4">下一页</NuxtLink>
     </div>
+    </template>
   </section>
 </template>

@@ -25,13 +25,18 @@ function isFocusPath(path: string) {
   return QUIET_PREFIXES.some(prefix => path.startsWith(prefix))
 }
 
+const canAutoShow = () =>
+  mounted.value
+  && !isFocusPath(route.path)
+  && !open.value
+  && !document.querySelector('[aria-modal="true"]')
+
 onMounted(() => {
   mounted.value = true
-  // 也不要盖住用户已经打开的弹窗
+  // 也不要盖住用户已经打开的弹窗，拉取公告期间若切入专注路径同样取消弹窗
   autoTimer = setTimeout(() => {
-    if (isFocusPath(route.path)) return
-    if (document.querySelector('[aria-modal="true"]')) return
-    showIfNew()
+    if (!canAutoShow()) return
+    showIfNew(canAutoShow)
   }, 700)
   window.addEventListener('keydown', onKeydown)
 })
@@ -72,10 +77,9 @@ function trapTab(e: KeyboardEvent) {
 }
 
 // 从练习页离开后补一次提示（首次进入练习时不打断）
-watch(() => route.path, (path) => {
-  if (!mounted.value || isFocusPath(path) || open.value) return
-  if (document.querySelector('[aria-modal="true"]')) return
-  showIfNew()
+watch(() => route.path, () => {
+  if (!canAutoShow()) return
+  showIfNew(canAutoShow)
 })
 
 function onKeydown(e: KeyboardEvent) {

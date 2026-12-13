@@ -1,6 +1,7 @@
 package com.quiz.config;
 
 import com.quiz.auth.JwtAuthFilter;
+import jakarta.servlet.DispatcherType;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -50,6 +51,8 @@ public class SecurityConfig {
                     res.getWriter().write("{\"message\":\"无权访问\"}");
                 }))
             .authorizeHttpRequests(auth -> auth
+                // 放行容器错误派发（/error），避免异常渲染二次触发 401/403
+                .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                 // 公开入口：仅放行明确无需登录的认证接口与健康探针
                 .requestMatchers("/api/health", "/actuator/health",
                         "/api/auth/register", "/api/auth/login",

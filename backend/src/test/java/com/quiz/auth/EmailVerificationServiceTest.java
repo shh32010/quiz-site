@@ -55,6 +55,9 @@ class EmailVerificationServiceTest {
         verify(jdbc).queryForList(contains("not coalesce(p.disabled, false)"), anyString());
         verify(jdbc).update(contains("and not coalesce(disabled, false)"),
                 eq("alice@example.com"), eq(uid), eq("alice@example.com"), eq("alice@example.com"));
+        // 邮箱验证通过后应清理其他账号上尚未验证的同名历史残留邮箱/待验证邮箱
+        verify(jdbc).update(contains("where id <> ?"),
+                eq("alice@example.com"), eq("alice@example.com"), eq(uid), eq("alice@example.com"), eq("alice@example.com"));
 
         // 2) 已被其他已验证账号占用 -> 拒绝
         when(jdbc.queryForObject(contains("email_verified and id <> ?"), eq(Integer.class), eq("alice@example.com"), eq(uid)))
@@ -105,5 +108,40 @@ class EmailVerificationServiceTest {
         asyncTask[0].run();
         verify(mail, times(1)).sendVerificationLink(eq("alice@example.com"), eq("alice"), anyString());
         verify(jdbc).update(contains("created_at = now() - interval '50 seconds'"), anyString());
+    }
+
+    @Test
+    void sendEnforcesTargetEmailCooldownAndDailyCapAcrossDifferentProfilesWithOrderedLocks() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        MailService mail = mock(MailService.class);
+        TransactionTemplate tx = mock(TransactionTemplate.class);
+        when(tx.execute(any())).thenAnswer(inv -> {
+            TransactionCallback<?> cb = inv.getArgument(0);
+            return cb.doInTransaction(mock(TransactionStatus.class));
+        });
+        when(mail.enabled()).thenReturn(true);
+
+        UUID otherUid = UUID.randomUUID();
+        when(jdbc.queryForObject(contains("where profile_id = ?"), eq(Integer.class), eq(otherUid))).thenReturn(0);
+        // 1) 同目标邮箱（忽略大小写）60 秒内已被其他账号发送 -> 拒绝且不落库不发信
+        when(jdbc.queryForObject(contains("lower(email) = ? and created_at > now() - interval '60 seconds'"),
+                eq(Integer.class), eq("victim@example.com"))).thenReturn(1);
+
+        EmailVerificationService service = new EmailVerificationService(jdbc, mail, tx, Runnable::run);
+        assertThat(service.send(otherUid, "  Victim@Example.COM ", "attacker")).isFalse();
+        verify(mail, never()).sendVerificationLink(anyString(), anyString(), anyString());
+
+        // 验证两把 advisory lock 按固定字典序（email_target < email_verify）获取防死锁
+        var lockOrder = inOrder(jdbc);
+        lockOrder.verify(jdbc).queryForList(contains("email_target:"), eq("victim@example.com"));
+        lockOrder.verify(jdbc).queryForList(contains("email_verify:"), eq(otherUid.toString()));
+
+        // 2) 同目标邮箱 24 小时已发满 5 次 -> 拒绝
+        when(jdbc.queryForObject(contains("lower(email) = ? and created_at > now() - interval '60 seconds'"),
+                eq(Integer.class), eq("victim@example.com"))).thenReturn(0);
+        when(jdbc.queryForObject(contains("lower(email) = ? and created_at > now() - interval '24 hours'"),
+                eq(Integer.class), eq("victim@example.com"))).thenReturn(5);
+        assertThat(service.send(otherUid, "victim@example.com", "attacker2")).isFalse();
+        verify(jdbc, never()).update(contains("insert into email_verification_token"), any(), any(), any());
     }
 }

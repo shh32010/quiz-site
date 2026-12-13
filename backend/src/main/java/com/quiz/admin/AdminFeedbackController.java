@@ -130,6 +130,9 @@ public class AdminFeedbackController {
         if (found.isEmpty()) {
             throw new IllegalArgumentException("反馈记录不存在");
         }
+        if (!"open".equals(found.getFirst().get("status"))) {
+            throw new IllegalArgumentException("该反馈已处理，无需重复操作");
+        }
         Object questionId = found.getFirst().get("question_id");
 
         List<Long> affectedIds;
@@ -138,6 +141,7 @@ public class AdminFeedbackController {
                     update feedback
                        set status = ?, admin_note = ?, handled_at = now()
                      where (id = ? or (question_id = ? and status = 'open'))
+                       and status = 'open'
                     returning id
                     """, Long.class, targetStatus, note, id, questionId);
         } else {
@@ -145,8 +149,12 @@ public class AdminFeedbackController {
                     update feedback
                        set status = ?, admin_note = ?, handled_at = now()
                      where id = ?
+                       and status = 'open'
                     returning id
                     """, Long.class, targetStatus, note, id);
+        }
+        if (affectedIds.isEmpty()) {
+            throw new IllegalArgumentException("该反馈已处理，无需重复操作");
         }
         int updated = affectedIds.size();
 

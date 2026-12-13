@@ -3,6 +3,7 @@ package com.quiz.knowledge;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.quiz.chapter.ChapterRepository;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.List;
@@ -10,10 +11,15 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -269,5 +275,79 @@ class KnowledgeServiceTest {
                 eq("main"), eq("%main%"), eq("%main%"), eq("%main%"),
                 eq("main"), eq("main"), eq("%main%"), eq("%main%"),
                 eq("main"), eq("main"), eq(100), eq((100_000 - 1) * 100));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void sectionPinsCanonicalPaginationInCacheAndLoadsQuestionImages() {
+        ChapterRepository chapterRepo = mock(ChapterRepository.class);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.queryForList(contains("from t_chapter c"), eq(238)))
+                .thenReturn(List.of(Map.of("id", 238, "code", "S1-1", "name", "C 语言程序的结构")));
+        when(jdbc.queryForList(contains("select id, node_id as \"nodeId\""), eq(238)))
+                .thenReturn(List.of());
+        when(jdbc.queryForList(contains("join kb_entry e"), eq(238)))
+                .thenReturn(List.of(Map.of("nodeId", 239, "nodeCode", "S1-1.1", "nodeName", "考点",
+                        "revNo", 1, "blocksJson", "[]")));
+        when(jdbc.queryForList(contains("join lateral"), eq(238))).thenReturn(List.of());
+
+        KnowledgeService service = new KnowledgeService(chapterRepo, jdbc, new ObjectMapper());
+        Map<String, Object> res = service.section(238, 999999, 1);
+
+        assertThat(res.get("page")).isEqualTo(1);
+        assertThat(res.get("size")).isEqualTo(((List<?>) res.get("entries")).size());
+        ArgumentCaptor<String> qSql = ArgumentCaptor.forClass(String.class);
+        verify(jdbc).queryForList(argThat((String s) -> s != null && s.contains("join lateral")), eq(238));
+        verify(jdbc, org.mockito.Mockito.atLeastOnce()).queryForList(qSql.capture(), eq(238));
+        assertThat(qSql.getAllValues()).anySatisfy(s ->
+                assertThat(s).contains("has_image").contains("imageUrl").contains("imageUrls"));
+    }
+
+    @Test
+    void treeAllCachesSingleAllKeyWithUnlessEmptyAndControllerFiltersInvalidSubject() throws Exception {
+        var method = KnowledgeService.class.getMethod("treeAll");
+        var cacheable = method.getAnnotation(org.springframework.cache.annotation.Cacheable.class);
+        assertThat(cacheable).isNotNull();
+        assertThat(cacheable.value()).containsExactly("knowledgeTree");
+        assertThat(cacheable.key()).isEqualTo("'all'");
+        assertThat(cacheable.unless()).contains("isEmpty()");
+
+        ChapterRepository repo = mock(ChapterRepository.class);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        com.quiz.chapter.Chapter ch4 = new com.quiz.chapter.Chapter();
+        ch4.setId(1);
+        ch4.setSubjectId(4);
+        ch4.setCode("A1");
+        ch4.setName("理论");
+        ch4.setLevel((short) 1);
+        ch4.setItemOrder(1);
+        when(repo.findByDeletedFalseOrderBySubjectIdAscItemOrderAscIdAsc()).thenReturn(List.of(ch4));
+        doNothing().when(jdbc).query(anyString(), any(org.springframework.jdbc.core.RowCallbackHandler.class));
+
+        KnowledgeService service = new KnowledgeService(repo, jdbc, new ObjectMapper());
+        KnowledgeController controller = new KnowledgeController(service);
+        assertThat(controller.tree(4)).hasSize(1);
+        assertThat(controller.tree(9999)).isEmpty();
+    }
+
+    @Test
+    void detailMapsL2ToSelfSectionIdFiltersDeletedChapterAndSaveProgressRejectsMissingSection() {
+        ChapterRepository repo = mock(ChapterRepository.class);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.queryForList(contains("from t_chapter c"), eq(9999))).thenReturn(List.of());
+        when(jdbc.queryForList(contains("from t_knowledge_point k"), eq(9999))).thenReturn(List.of());
+
+        KnowledgeService service = new KnowledgeService(repo, jdbc, new ObjectMapper());
+        assertThat(service.detail(9999)).isNull();
+        ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
+        verify(jdbc, org.mockito.Mockito.times(2)).queryForList(sqlCaptor.capture(), eq(9999));
+        assertThat(sqlCaptor.getAllValues().get(0)).contains("when c.level = 2 then c.id");
+        assertThat(sqlCaptor.getAllValues().get(1)).contains("when c.level = 2 then c.id").contains("not c.deleted");
+
+        when(jdbc.queryForList(contains("insert into user_knowledge_progress"), any(Object[].class)))
+                .thenReturn(List.of());
+        assertThatThrownBy(() -> service.saveProgress(UUID.randomUUID(), 999999, 50, true, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("章节不存在");
     }
 }

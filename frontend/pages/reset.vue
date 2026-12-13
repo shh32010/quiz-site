@@ -1,10 +1,30 @@
 <script setup lang="ts">
 // 重置密码：从邮件链接进入，?token=xxx
-useHead({ title: '重置密码' })
+import { scrubLocationQueryParam } from '~/utils/url'
+
+useHead({
+  title: '重置密码',
+  meta: [{ name: 'referrer', content: 'no-referrer' }],
+})
+
 const api = useApi()
 const auth = useAuth()
 const route = useRoute()
-const token = computed(() => String(route.query.token ?? ''))
+// 首屏读取后即刻从地址栏擦除 token，避免随 Referer 或浏览器历史泄露
+const token = ref(String(route.query.token ?? '').trim())
+
+watch(() => route.query.token, (val) => {
+  const next = String(val ?? '').trim()
+  if (!next) return
+  token.value = next
+  if (!import.meta.server && typeof window !== 'undefined') scrubLocationQueryParam('token')
+})
+
+onMounted(() => {
+  const fromQuery = String(route.query.token ?? '').trim()
+  if (fromQuery) token.value = fromQuery
+  scrubLocationQueryParam('token')
+})
 const password = ref('')
 const confirm = ref('')
 const msg = ref('')

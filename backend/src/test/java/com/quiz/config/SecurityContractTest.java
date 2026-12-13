@@ -320,12 +320,12 @@ class SecurityContractTest {
                 .andExpect(status().isForbidden());
 
         mvc.perform(options("/api/practice/history")
-                        .header("Origin", "http://101.37.14.222")
+                        .header("Origin", "http://203.0.113.10")
                         .header("Access-Control-Request-Method", "GET"))
                 .andExpect(status().isForbidden());
 
         mvc.perform(options("/api/practice/history")
-                        .header("Origin", "https://101-37-14-222.sslip.io")
+                        .header("Origin", "https://203-0-113-10.sslip.io")
                         .header("Access-Control-Request-Method", "GET"))
                 .andExpect(status().isForbidden());
 

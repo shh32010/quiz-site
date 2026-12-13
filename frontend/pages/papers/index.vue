@@ -3,7 +3,12 @@
 import { buildPaperListJsonLd, toSafeJsonLd } from '~/utils/seo'
 import type { PaperSummary } from '~/types/quiz'
 
-const { data } = await useFetch<PaperSummary[]>('/api/papers')
+const { data, error } = await useFetch<PaperSummary[]>('/api/papers')
+
+if (import.meta.server && error.value) {
+  const event = useRequestEvent()
+  if (event) setResponseStatus(event, 503)
+}
 
 useHead(() => ({
   title: '历年真题 · 专转本计算机刷题',
@@ -16,6 +21,10 @@ useHead(() => ({
 <template>
   <section class="space-y-5">
     <UiPageHeader title="历年真题" :subtitle="`共 ${data?.length ?? 0} 套（2005–2025），按卷面分节出题。`" />
+
+    <p v-if="error" class="rounded-lg border border-danger-border bg-danger-bg px-3 py-2 text-sm text-danger-fg">
+      真题列表加载失败，请稍后刷新重试。
+    </p>
 
     <ul class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       <li v-for="p in data ?? []" :key="p.id">

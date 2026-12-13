@@ -25,6 +25,10 @@ class StatsControllerTest {
         StatsController controller = new StatsController(jdbc);
 
         controller.collect(new StatsController.CollectReq("/admin", "visitor_12345678", null, false), req);
+        controller.collect(new StatsController.CollectReq("/ADMIN", "visitor_12345678", null, false), req);
+        controller.collect(new StatsController.CollectReq("//admin/users", "visitor_12345678", null, false), req);
+        controller.collect(new StatsController.CollectReq("/reset?token=secret", "visitor_12345678", null, false), req);
+        controller.collect(new StatsController.CollectReq("/forgot", "visitor_12345678", null, false), req);
         controller.collect(new StatsController.CollectReq("/verify-email?token=abc", "visitor_12345678", null, false), req);
 
         when(req.getHeader("User-Agent")).thenReturn("Googlebot/2.1");

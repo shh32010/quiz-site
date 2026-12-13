@@ -71,4 +71,22 @@ class ApiExceptionHandlerTest {
         assertThat(r2.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
         assertThat(((Map<String, String>) r2.getBody()).get("message")).isEqualTo("无权执行此操作");
     }
+
+    @Test
+    void mapsMvc4xxExceptionsInsteadOf500() throws Exception {
+        ApiExceptionHandler handler = new ApiExceptionHandler();
+
+        var mismatch = new org.springframework.web.method.annotation.MethodArgumentTypeMismatchException(
+                "abc", Integer.class, "id", null, new NumberFormatException("abc"));
+        assertThat(handler.badRequest(mismatch).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+
+        var missingParam = new org.springframework.web.bind.MissingServletRequestParameterException("q", "String");
+        assertThat(handler.badRequest(missingParam).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+
+        var methodEx = new org.springframework.web.HttpRequestMethodNotSupportedException("DELETE");
+        assertThat(handler.methodNotAllowed(methodEx).getStatusCode()).isEqualTo(HttpStatus.METHOD_NOT_ALLOWED);
+
+        var mediaEx = new org.springframework.web.HttpMediaTypeNotSupportedException("text/plain");
+        assertThat(handler.unsupportedMediaType(mediaEx).getStatusCode()).isEqualTo(HttpStatus.UNSUPPORTED_MEDIA_TYPE);
+    }
 }

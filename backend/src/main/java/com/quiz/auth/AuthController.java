@@ -1,5 +1,7 @@
 package com.quiz.auth;
 
+import com.quiz.common.BoundedLocalLimiter;
+import com.quiz.common.ClientIpResolver;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Email;
@@ -17,7 +19,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.lang.Nullable;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.crypto.password.PasswordEncoder;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 
 import java.nio.charset.StandardCharsets;
@@ -30,7 +32,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
  * 注册 / 登录 / 当前用户 / 绑定邮箱。
@@ -59,12 +61,15 @@ public class AuthController {
 
     private static final int MAX_IP_IDENTIFIER_FAILURES = 5;
     private static final int MAX_GLOBAL_ACCOUNT_FAILURES = 25;
+    private static final int MAX_REGISTER_PER_IP_HOUR = 10;
     private static final Duration LOGIN_LOCK_TTL = Duration.ofMinutes(15);
+    private static final Duration REGISTER_LIMIT_TTL = Duration.ofHours(1);
     private static final int LOCAL_FAIL_MAX_KEYS = 5_000;
     private static final String FALLBACK_DUMMY_BCRYPT =
             "$2a$10$7EqJtq98hPqEX7fNZaFWoOHiZ/0x5J4nN9vH1t1J9g1k7tX8Z3K6u";
 
     private static final DefaultRedisScript<Long> INCR_FAIL_SCRIPT;
+    private static final DefaultRedisScript<Long> ACQUIRE_REGISTER_SCRIPT;
 
     static {
         INCR_FAIL_SCRIPT = new DefaultRedisScript<>();
@@ -74,9 +79,17 @@ public class AuthController {
                 redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
                 return c
                 """);
-    }
 
-    private record LocalFailEntry(int count, long expiresAtMs) {}
+        ACQUIRE_REGISTER_SCRIPT = new DefaultRedisScript<>();
+        ACQUIRE_REGISTER_SCRIPT.setResultType(Long.class);
+        ACQUIRE_REGISTER_SCRIPT.setScriptText("""
+                local c = tonumber(redis.call('GET', KEYS[1]) or '0')
+                if c >= tonumber(ARGV[1]) then return 0 end
+                c = redis.call('INCR', KEYS[1])
+                if c == 1 then redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2])) end
+                return 1
+                """);
+    }
 
     private final UserRepository users;
     private final PasswordEncoder encoder;
@@ -84,26 +97,48 @@ public class AuthController {
     private final org.springframework.jdbc.core.JdbcTemplate jdbc;
     private final EmailVerificationService verification;
     private final StringRedisTemplate redis;
+    private final TransactionTemplate tx;
     private final String dummyPasswordHash;
-    private final ConcurrentHashMap<String, LocalFailEntry> localFailFallback = new ConcurrentHashMap<>();
+    private final BoundedLocalLimiter.BoundedExpiringCounter localFailFallback;
+    private final BoundedLocalLimiter.BoundedExpiringCounter localRegisterFallback;
 
     public AuthController(UserRepository users, PasswordEncoder encoder, JwtService jwt,
                           org.springframework.jdbc.core.JdbcTemplate jdbc,
                           EmailVerificationService verification) {
-        this(users, encoder, jwt, jdbc, verification, null);
+        this(users, encoder, jwt, jdbc, verification, null, null, LOCAL_FAIL_MAX_KEYS);
+    }
+
+    public AuthController(UserRepository users, PasswordEncoder encoder, JwtService jwt,
+                          org.springframework.jdbc.core.JdbcTemplate jdbc,
+                          EmailVerificationService verification,
+                          @Nullable StringRedisTemplate redis) {
+        this(users, encoder, jwt, jdbc, verification, redis, null, LOCAL_FAIL_MAX_KEYS);
     }
 
     @Autowired
     public AuthController(UserRepository users, PasswordEncoder encoder, JwtService jwt,
                           org.springframework.jdbc.core.JdbcTemplate jdbc,
                           EmailVerificationService verification,
-                          @Nullable StringRedisTemplate redis) {
+                          @Nullable StringRedisTemplate redis,
+                          @Nullable TransactionTemplate tx) {
+        this(users, encoder, jwt, jdbc, verification, redis, tx, LOCAL_FAIL_MAX_KEYS);
+    }
+
+    AuthController(UserRepository users, PasswordEncoder encoder, JwtService jwt,
+                   org.springframework.jdbc.core.JdbcTemplate jdbc,
+                   EmailVerificationService verification,
+                   @Nullable StringRedisTemplate redis,
+                   @Nullable TransactionTemplate tx,
+                   int localFallbackMaxKeys) {
         this.users = users;
         this.encoder = encoder;
         this.jwt = jwt;
         this.jdbc = jdbc;
         this.verification = verification;
         this.redis = redis;
+        this.tx = tx;
+        this.localFailFallback = new BoundedLocalLimiter.BoundedExpiringCounter(localFallbackMaxKeys, LOGIN_LOCK_TTL);
+        this.localRegisterFallback = new BoundedLocalLimiter.BoundedExpiringCounter(localFallbackMaxKeys, REGISTER_LIMIT_TTL);
         String encoded = encoder.encode("dummy-" + UUID.randomUUID());
         this.dummyPasswordHash = (encoded == null || encoded.isBlank()) ? FALLBACK_DUMMY_BCRYPT : encoded;
     }
@@ -112,6 +147,10 @@ public class AuthController {
     public ResponseEntity<?> register(@Valid @RequestBody RegisterReq req, HttpServletRequest request) {
         if (PasswordPolicy.tooLong(req.password())) {
             return ResponseEntity.badRequest().body(Map.of("message", PasswordPolicy.tooLongMessage()));
+        }
+        if (!tryAcquireRegisterQuota(clientIp(request))) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body(Map.of("message", "当前网络注册过于频繁，请 1 小时后再试"));
         }
         if (users.existsByUsernameIgnoreCase(req.username())) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", "用户名已被占用"));
@@ -188,9 +227,9 @@ public class AuthController {
                     .body(Map.of("message", "登录尝试过于频繁，请 15 分钟后再试"));
         }
         if (u == null || u.getPasswordHash() == null || !matched) {
-            recordLoginFailure(ipIdLockKey);
+            recordLoginFailure(ipIdLockKey, MAX_IP_IDENTIFIER_FAILURES);
             if (globalAcctKey != null) {
-                recordLoginFailure(globalAcctKey);
+                recordLoginFailure(globalAcctKey, MAX_GLOBAL_ACCOUNT_FAILURES);
             }
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("message", "用户名/邮箱或密码错误"));
         }
@@ -223,7 +262,7 @@ public class AuthController {
                 .orElseGet(() -> ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("message", "用户不存在")));
     }
 
-    /** 绑定/修改邮箱（需当前密码确认）；传空邮箱表示解绑 */
+    /** 绑定/修改邮箱（需当前密码确认）；传空邮箱表示解绑。全程使用定向列 SQL 更新，防止 JPA 全列覆写竞态 */
     @PostMapping("/email")
     public ResponseEntity<?> bindEmail(@AuthenticationPrincipal UUID uid, @Valid @RequestBody BindEmailReq req) {
         if (uid == null) {
@@ -233,20 +272,31 @@ public class AuthController {
         if (u == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("message", "用户不存在"));
         }
-        if (PasswordPolicy.tooLong(req.password())
-                || u.getPasswordHash() == null
-                || !encoder.matches(req.password(), u.getPasswordHash())) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "当前密码错误"));
+        String expectedHash = u.getPasswordHash();
+        ResponseEntity<?> pwErr = verifyCurrentPassword(uid, req.password(), expectedHash);
+        if (pwErr != null) {
+            return pwErr;
         }
         String email = normalizeEmail(req.email());
         if (email == null) {
-            // 解绑：清掉邮箱和待验证状态，并作废未使用的验证令牌
-            u.setEmail(null);
-            u.setEmailVerified(false);
-            u.setPendingEmail(null);
+            // 解绑：短事务内定向清邮箱与待验证状态，并作废未使用的验证/重置令牌
             try {
-                users.save(u);
-                verification.invalidate(uid);
+                Boolean ok = inTx(() -> {
+                    int updated = jdbc.update("""
+                            update profiles
+                               set email = null, email_verified = false, pending_email = null
+                             where id = ? and password_hash = ? and not coalesce(disabled, false)
+                            """, uid, expectedHash);
+                    if (updated == 0) {
+                        return false;
+                    }
+                    verification.invalidate(uid);
+                    jdbc.update("update password_reset_token set used_at = now() where profile_id = ? and used_at is null", uid);
+                    return true;
+                });
+                if (!Boolean.TRUE.equals(ok)) {
+                    return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", "账号状态已变更，请重新登录后再试"));
+                }
             } catch (DataIntegrityViolationException e) {
                 return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", "邮箱已被使用"));
             }
@@ -258,9 +308,21 @@ public class AuthController {
         // 已绑定且已验证的同一邮箱：清掉待验证状态，避免旧令牌继续生效
         if (email.equalsIgnoreCase(u.getEmail() == null ? "" : u.getEmail())
                 && Boolean.TRUE.equals(u.getEmailVerified())) {
-            u.setPendingEmail(null);
-            users.save(u);
-            verification.invalidate(uid);
+            Boolean ok = inTx(() -> {
+                int updated = jdbc.update("""
+                        update profiles
+                           set pending_email = null
+                         where id = ? and password_hash = ? and not coalesce(disabled, false)
+                        """, uid, expectedHash);
+                if (updated == 0) {
+                    return false;
+                }
+                verification.invalidate(uid);
+                return true;
+            });
+            if (!Boolean.TRUE.equals(ok)) {
+                return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", "账号状态已变更，请重新登录后再试"));
+            }
             return ResponseEntity.ok(Map.of(
                     "ok", true, "email", email, "emailVerified", true,
                     "pendingEmail", "", "mailSent", false));
@@ -272,10 +334,23 @@ public class AuthController {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", "邮箱已被使用"));
         }
 
-        // 新邮箱先写 pending_email，验证通过后才替换 email
-        u.setPendingEmail(email);
+        // 新邮箱先写 pending_email，验证通过后才替换 email，并同步作废残留重置令牌
         try {
-            users.save(u);
+            Boolean ok = inTx(() -> {
+                int updated = jdbc.update("""
+                        update profiles
+                           set pending_email = ?
+                         where id = ? and password_hash = ? and not coalesce(disabled, false)
+                        """, email, uid, expectedHash);
+                if (updated == 0) {
+                    return false;
+                }
+                jdbc.update("update password_reset_token set used_at = now() where profile_id = ? and used_at is null", uid);
+                return true;
+            });
+            if (!Boolean.TRUE.equals(ok)) {
+                return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", "账号状态已变更，请重新登录后再试"));
+            }
         } catch (DataIntegrityViolationException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", "邮箱已被使用"));
         }
@@ -288,8 +363,7 @@ public class AuthController {
                 "mailSent", sent));
     }
 
-    /** 修改密码（需当前密码确认）；成功后作废所有未使用的重置令牌 */
-    @Transactional
+    /** 修改密码（BCrypt 校验与哈希移出事务外，数据库原子递增 token_version）；成功后作废所有未使用的重置令牌 */
     @PostMapping("/password")
     public ResponseEntity<?> changePassword(@AuthenticationPrincipal UUID uid,
                                             @Valid @RequestBody ChangePasswordReq req) {
@@ -300,24 +374,67 @@ public class AuthController {
         if (u == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("message", "用户不存在"));
         }
-        if (PasswordPolicy.tooLong(req.oldPassword())
-                || u.getPasswordHash() == null
-                || !encoder.matches(req.oldPassword(), u.getPasswordHash())) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "当前密码错误"));
+        String expectedHash = u.getPasswordHash();
+        ResponseEntity<?> pwErr = verifyCurrentPassword(uid, req.oldPassword(), expectedHash);
+        if (pwErr != null) {
+            return pwErr;
         }
         if (PasswordPolicy.tooLong(req.newPassword())) {
             return ResponseEntity.badRequest().body(Map.of("message", PasswordPolicy.tooLongMessage()));
         }
-        if (encoder.matches(req.newPassword(), u.getPasswordHash())) {
+        if (encoder.matches(req.newPassword(), expectedHash)) {
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of("message", "新密码不能与当前密码相同"));
         }
-        int newVersion = (u.getTokenVersion() == null ? 0 : u.getTokenVersion()) + 1;
         String hash = encoder.encode(req.newPassword());
-        jdbc.update("update profiles set password_hash = ?, token_version = ? where id = ?", hash, newVersion, uid);
-        jdbc.update("update password_reset_token set used_at = now() where profile_id = ? and used_at is null", uid);
-        // 当前会话换发新 token，其他设备上的旧 token 立即失效（不修改托管实体 u，避免 Hibernate 提交时二次全列 UPDATE）
-        String newToken = jwt.issue(u.getId(), u.getUsername(), u.getRole(), newVersion);
+
+        List<Map<String, Object>> updated = inTx(() -> {
+            List<Map<String, Object>> rows = jdbc.queryForList("""
+                    update profiles
+                       set password_hash = ?,
+                           token_version = coalesce(token_version, 0) + 1
+                     where id = ? and password_hash = ? and not coalesce(disabled, false)
+                    returning token_version as "tokenVersion", username, role
+                    """, hash, uid, expectedHash);
+            if (rows.isEmpty()) {
+                return List.of();
+            }
+            jdbc.update("update password_reset_token set used_at = now() where profile_id = ? and used_at is null", uid);
+            return rows;
+        });
+        if (updated == null || updated.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", "账号状态已变更，请重新登录后再试"));
+        }
+        Map<String, Object> row = updated.getFirst();
+        int newVersion = row.get("tokenVersion") instanceof Number n ? n.intValue() : 1;
+        String username = row.get("username") == null ? u.getUsername() : row.get("username").toString();
+        String role = row.get("role") == null ? u.getRole() : row.get("role").toString();
+        // 当前会话按数据库原子返回的新版本换发 token，其他设备及并发改密旧 token 立即失效
+        String newToken = jwt.issue(u.getId(), username, role, newVersion);
         return ResponseEntity.ok(Map.of("ok", true, "token", newToken));
+    }
+
+    /** 校验敏感操作原密码并接入失败锁定，防止已登录凭证下的原密码暴力枚举 */
+    private ResponseEntity<?> verifyCurrentPassword(UUID uid, String rawPassword, String expectedHash) {
+        String pwdLockKey = scopedKey("quiz:auth:pwdcheck:", uid.toString());
+        if (isLoginLocked(pwdLockKey, MAX_IP_IDENTIFIER_FAILURES)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body(Map.of("message", "当前密码错误次数过多，请 15 分钟后再试"));
+        }
+        if (PasswordPolicy.tooLong(rawPassword)
+                || expectedHash == null
+                || !encoder.matches(rawPassword, expectedHash)) {
+            recordLoginFailure(pwdLockKey, MAX_IP_IDENTIFIER_FAILURES);
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "当前密码错误"));
+        }
+        clearLoginFailure(pwdLockKey);
+        return null;
+    }
+
+    private <T> T inTx(Supplier<T> action) {
+        if (tx == null) {
+            return action.get();
+        }
+        return tx.execute(status -> action.get());
     }
 
     /** 登录/注册成功后记录最近 IP 与时间；记录失败不影响主流程 */
@@ -330,13 +447,29 @@ public class AuthController {
         }
     }
 
-    /** 仅信任同机 Nginx 覆盖写入的 X-Real-IP，无此头时回退底层连接地址，忽略可伪造的 X-Forwarded-For */
+    /** 仅当请求来自本机 Nginx 环回代理时才采信 X-Real-IP，直连请求直接取连接地址 */
     private static String clientIp(HttpServletRequest request) {
-        String real = request.getHeader("X-Real-IP");
-        if (real != null && !real.isBlank()) {
-            return truncateIp(real.trim());
+        return ClientIpResolver.resolve(request, "");
+    }
+
+    private boolean tryAcquireRegisterQuota(String ip) {
+        String key = scopedKey("quiz:auth:reg:", ip == null ? "" : ip);
+        if (redis != null) {
+            try {
+                Long res = redis.execute(
+                        ACQUIRE_REGISTER_SCRIPT,
+                        List.of(key),
+                        String.valueOf(MAX_REGISTER_PER_IP_HOUR),
+                        String.valueOf(REGISTER_LIMIT_TTL.toSeconds())
+                );
+                if (res != null) {
+                    return Long.valueOf(1L).equals(res);
+                }
+            } catch (Exception e) {
+                log.warn("写入 Redis 注册频控异常，降级为本地内存: {}", e.getMessage());
+            }
         }
-        return truncateIp(request.getRemoteAddr());
+        return localRegisterFallback.tryAcquire(key, MAX_REGISTER_PER_IP_HOUR);
     }
 
     private boolean isLoginLocked(String key, int threshold) {
@@ -348,18 +481,10 @@ public class AuthController {
                 log.warn("读取 Redis 登录失败计数异常，降级为本地内存: {}", e.getMessage());
             }
         }
-        LocalFailEntry entry = localFailFallback.get(key);
-        if (entry == null) {
-            return false;
-        }
-        if (entry.expiresAtMs() <= System.currentTimeMillis()) {
-            localFailFallback.remove(key, entry);
-            return false;
-        }
-        return entry.count() >= threshold;
+        return localFailFallback.isAtLeast(key, threshold);
     }
 
-    private void recordLoginFailure(String key) {
+    private void recordLoginFailure(String key, int lockThreshold) {
         if (redis != null) {
             try {
                 redis.execute(INCR_FAIL_SCRIPT, List.of(key), String.valueOf(LOGIN_LOCK_TTL.toSeconds()));
@@ -368,18 +493,7 @@ public class AuthController {
                 log.warn("写入 Redis 登录失败计数异常，降级为本地内存: {}", e.getMessage());
             }
         }
-        long now = System.currentTimeMillis();
-        if (localFailFallback.size() > LOCAL_FAIL_MAX_KEYS) {
-            localFailFallback.entrySet().removeIf(en -> en.getValue().expiresAtMs() <= now);
-            if (localFailFallback.size() > LOCAL_FAIL_MAX_KEYS) {
-                localFailFallback.clear();
-            }
-        }
-        long exp = now + LOGIN_LOCK_TTL.toMillis();
-        localFailFallback.compute(key, (k, old) -> {
-            int base = (old == null || old.expiresAtMs() <= now) ? 0 : old.count();
-            return new LocalFailEntry(base + 1, exp);
-        });
+        localFailFallback.increment(key, lockThreshold);
     }
 
     private void clearLoginFailure(String key) {
@@ -394,19 +508,16 @@ public class AuthController {
     }
 
     private static String loginFailKey(String raw) {
+        return scopedKey("quiz:auth:fail:", raw);
+    }
+
+    private static String scopedKey(String prefix, String raw) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
-            return "quiz:auth:fail:" + HexFormat.of().formatHex(md.digest(raw.getBytes(StandardCharsets.UTF_8))).substring(0, 24);
+            return prefix + HexFormat.of().formatHex(md.digest(raw.getBytes(StandardCharsets.UTF_8))).substring(0, 24);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 不可用", e);
         }
-    }
-
-    private static String truncateIp(String ip) {
-        if (ip == null) {
-            return "";
-        }
-        return ip.length() > 64 ? ip.substring(0, 64) : ip;
     }
 
     private static String normalizeEmail(String email) {

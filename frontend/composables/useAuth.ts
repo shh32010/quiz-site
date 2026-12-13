@@ -11,6 +11,17 @@ export function useAuth() {
   const expiredNoticeAt = useState<number>('auth_expired_notice_at', () => 0)
   // 每次保存/清除凭证递增序号，确保已登录状态下切换其他账号也能触发顶栏重新拉取 /api/auth/me
   const authSeq = useState<number>('auth_seq', () => 0)
+  // 防止多个并发 401 或跨标签页事件同时触发重复跳登录页
+  const redirectingToLogin = useState<boolean>('auth_redirecting_login', () => false)
+
+  function redirectToLogin(fullPath: string) {
+    if (import.meta.server || typeof window === 'undefined') return
+    if (route.path === '/login' || redirectingToLogin.value) return
+    redirectingToLogin.value = true
+    Promise.resolve(router.push({ path: '/login', query: { redirect: fullPath } }))
+      .catch(() => { /* 忽略导航中止 */ })
+      .finally(() => { redirectingToLogin.value = false })
+  }
 
   /** 从 localStorage 同步登录态（仅客户端） */
   function sync() {
@@ -69,18 +80,41 @@ export function useAuth() {
       expiredNoticeAt.value = Date.now()
       useToast().show('登录已过期，请重新登录', 'warn', 5000)
     }
-    const redirect = route.fullPath
-    router.push({ path: '/login', query: { redirect } })
+    redirectToLogin(route.fullPath)
+  }
+
+  /** 监听其他标签页的登出与账号切换，保持登录态与本地缓存一致 */
+  function onStorage(e: StorageEvent) {
+    if (e.key !== 'quiz_token' && e.key !== null) return
+    if (e.key === 'quiz_token' && e.newValue === e.oldValue) return
+    const adminVerified = useState<boolean>('admin_verified', () => false)
+    if (!api.hasToken()) {
+      if (!loggedIn.value && !adminVerified.value) return
+      clearUserLocalCache()
+      loggedIn.value = false
+      initialized.value = true
+      authSeq.value += 1
+      if (route.path.startsWith('/admin')) {
+        redirectToLogin(route.fullPath)
+      }
+      return
+    }
+    clearUserLocalCache()
+    loggedIn.value = true
+    initialized.value = true
+    authSeq.value += 1
   }
 
   function bindAuthExpired() {
     if (import.meta.server) return
     window.addEventListener('quiz-auth-expired', onAuthExpired)
+    window.addEventListener('storage', onStorage)
   }
 
   function unbindAuthExpired() {
     if (import.meta.server) return
     window.removeEventListener('quiz-auth-expired', onAuthExpired)
+    window.removeEventListener('storage', onStorage)
   }
 
   return {

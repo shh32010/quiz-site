@@ -14,6 +14,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.lang.Nullable;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -171,8 +173,22 @@ public class AnnouncementController {
                     "发布站内公告版本 " + version + "（" + title + "）",
                     beforeSnapshot, Map.of("version", version, "title", title, "itemCount", itemsObj.size()));
         }
-        cache = new CachedEntry(updated, System.currentTimeMillis());
+        updateCacheAfterCommit(updated);
         return updated;
+    }
+
+    /** 若处于 Spring 事务中则等事务提交后再切换进程内缓存，防止事务回滚后内存残留脏公告 */
+    private void updateCacheAfterCommit(Map<String, Object> updated) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    cache = new CachedEntry(updated, System.currentTimeMillis());
+                }
+            });
+        } else {
+            cache = new CachedEntry(updated, System.currentTimeMillis());
+        }
     }
 
     private List<Map<String, Object>> parseList(String json) {

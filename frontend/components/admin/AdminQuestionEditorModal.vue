@@ -32,6 +32,7 @@ const ask = useConfirm()
 
 const loading = ref(false)
 const saving = ref(false)
+const confirming = ref(false)
 const clearingAiCache = ref(false)
 const error = ref('')
 const detail = ref<AdminQuestionDetailResponse | null>(null)
@@ -182,7 +183,7 @@ function normalizedBlankCount(): number | null {
 }
 
 async function saveChanges() {
-  if (!q.value || isGolden.value || saving.value) return
+  if (!q.value || isGolden.value || saving.value || confirming.value) return
   error.value = ''
   const validationErr = validateAdminQuestionDraft({
     stem: stem.value,
@@ -197,33 +198,43 @@ async function saveChanges() {
     return
   }
   const qid = q.value.id
+  // 确认弹窗弹出前先拍下完整提交快照，防止等待确认期间表单被修改导致提交预期外内容
+  const payload = {
+    stem: stem.value,
+    optionJson: draftOptionJson.value,
+    correct: correct.value,
+    analysis: analysis.value,
+    questionType: questionType.value,
+    // 将空字符串归一化为 null，不为历史 null 值自动补 1，避免误判为「填空数变更」
+    blankCount: normalizedBlankCount(),
+    score: Number(score.value),
+    reviewStatus: reviewStatus.value,
+    qcGrade: qcGrade.value,
+    forceResetAnswers: forceResetAnswers.value,
+    reason: reason.value,
+  }
 
   if (resetTriggered.value) {
-    const confirmed = await ask({
-      title: '确认修改判分字段并重算记录',
-      message: `本题（#${qid}）的答案/选项/题型/分值或隔离状态已变更（或勾选了强制重置）。保存后将自动清理该题历史作答与错题记录并重算已完结会话得分，确定继续吗？`,
-      confirmText: '确认保存并重算',
-      danger: true,
-    })
+    confirming.value = true
+    let confirmed = false
+    try {
+      confirmed = await ask({
+        title: '确认修改判分字段并重算记录',
+        message: `本题（#${qid}）的答案/选项/题型/分值或隔离状态已变更（或勾选了强制重置）。保存后将自动清理该题历史作答与错题记录并重算已完结会话得分，确定继续吗？`,
+        confirmText: '确认保存并重算',
+        danger: true,
+      })
+    } finally {
+      confirming.value = false
+    }
     if (!confirmed) return
   }
+  // 二次校验弹窗仍打开且当前题目未被切换，避免跨题误提交
+  if (!props.modelValue || q.value?.id !== qid) return
 
   saving.value = true
   try {
-    const res = await api.put<AdminQuestionMutationResult>(`/api/admin/questions/${qid}`, {
-      stem: stem.value,
-      optionJson: draftOptionJson.value,
-      correct: correct.value,
-      analysis: analysis.value,
-      questionType: questionType.value,
-      // 将空字符串归一化为 null，不为历史 null 值自动补 1，避免误判为「填空数变更」
-      blankCount: normalizedBlankCount(),
-      score: Number(score.value),
-      reviewStatus: reviewStatus.value,
-      qcGrade: qcGrade.value,
-      forceResetAnswers: forceResetAnswers.value,
-      reason: reason.value,
-    })
+    const res = await api.put<AdminQuestionMutationResult>(`/api/admin/questions/${qid}`, payload)
     const extra = res.judgeChanged
       ? `（已清作答 ${res.answersCleared ?? 0} 条、错题 ${res.wrongCleared ?? 0} 条、重算会话 ${res.sessionsRecalculated ?? 0} 个）`
       : '（仅文本更新，保留考生记录）'
@@ -252,15 +263,22 @@ async function clearAiCache() {
 }
 
 async function rollbackToAudit(auditId: number) {
-  if (!q.value || saving.value) return
+  if (!q.value || saving.value || confirming.value) return
   const qid = q.value.id
-  const ok = await ask({
-    title: '回滚题目版本',
-    message: `确定将题目 #${qid} 恢复至审计记录 #${auditId} 修改前的快照吗？若回滚涉及答案/选项/分值等判分字段，将重新清理当前作答记录并重算会话成绩（先前已被删除的历史作答无法随回滚恢复）。`,
-    confirmText: '确认回滚',
-    danger: true,
-  })
+  confirming.value = true
+  let ok = false
+  try {
+    ok = await ask({
+      title: '回滚题目版本',
+      message: `确定将题目 #${qid} 恢复至审计记录 #${auditId} 修改前的快照吗？若回滚涉及答案/选项/分值等判分字段，将重新清理当前作答记录并重算会话成绩（先前已被删除的历史作答无法随回滚恢复）。`,
+      confirmText: '确认回滚',
+      danger: true,
+    })
+  } finally {
+    confirming.value = false
+  }
   if (!ok) return
+  if (!props.modelValue || q.value?.id !== qid) return
   saving.value = true
   try {
     await api.post(`/api/admin/questions/rollback/${auditId}`, { reason: '管理后台手动点击回滚' })
@@ -530,7 +548,7 @@ function fmtShortTime(v?: string | null) {
                 <p class="truncate font-medium text-fg-primary">#{{ a.id }} · {{ a.summary }}</p>
                 <p class="text-[11px] text-fg-muted">{{ a.adminUsername || 'admin' }} · {{ fmtShortTime(a.createdAt) }}</p>
               </div>
-              <button v-if="a.beforeJson && !isGolden" type="button" :disabled="saving"
+              <button v-if="a.beforeJson && !isGolden" type="button" :disabled="saving || confirming"
                       class="min-h-9 shrink-0 rounded-lg border border-line-strong px-2.5 text-xs text-brand hover:bg-brand-soft disabled:opacity-50"
                       @click="rollbackToAudit(a.id)">
                 回滚到此修改前
@@ -547,7 +565,7 @@ function fmtShortTime(v?: string | null) {
                 @click="emit('update:modelValue', false)">
           取消
         </button>
-        <button type="button" :disabled="saving"
+        <button type="button" :disabled="saving || confirming"
                 class="min-h-11 rounded-lg bg-brand px-5 text-sm font-medium text-white hover:bg-brand-hover disabled:opacity-50"
                 @click="saveChanges">
           {{ saving ? '保存中…' : '保存修改并刷新缓存' }}

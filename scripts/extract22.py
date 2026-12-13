@@ -139,6 +139,9 @@ def main() -> None:
 
     doc = pymupdf.open(str(pdf))
     pages = parse_pages(args.pages, doc.page_count)
+    if not pages:
+        doc.close()
+        raise SystemExit(f"未匹配到任何有效页码（总页数 {doc.page_count}）：{args.pages}")
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

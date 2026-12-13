@@ -99,12 +99,19 @@ public class QuestionService {
             args.add(root);
             args.add(root);
         } else if (chapterId != null) {
+            // 与章节树保持同一口径：二级非叶子节点自身直属题已归入虚拟综合节点，仅二级节查子树时排除自身直属题
             where += """
                      and chapter_id in (
-                       with recursive sub as (
-                         select id from t_chapter where id = ? and not deleted
+                       with recursive sub_raw as (
+                         select id, level, true as is_root,
+                                exists (select 1 from t_chapter ch where ch.parent_id = t_chapter.id and not ch.deleted) as has_children
+                           from t_chapter where id = ? and not deleted
                          union all
-                         select c.id from t_chapter c join sub s on c.parent_id = s.id where not c.deleted
+                         select c.id, c.level, false as is_root, false as has_children
+                           from t_chapter c join sub_raw s on c.parent_id = s.id where not c.deleted
+                       ),
+                       sub as (
+                         select id from sub_raw where not (is_root and level = 2 and has_children)
                        ) select id from sub)
                     """;
             args.add(chapterId);
@@ -153,7 +160,7 @@ public class QuestionService {
         if (paperId == null) {
             orderBy = " order by id ";
         } else {
-            orderBy = " order by (select e.item_order from exam_paper_question e"
+            orderBy = " order by (select min(e.item_order) from exam_paper_question e"
                     + " where e.paper_id = ? and e.question_id = v_question_public.id and e.is_active)"
                     + " nulls last, id ";
             args.add(paperId);

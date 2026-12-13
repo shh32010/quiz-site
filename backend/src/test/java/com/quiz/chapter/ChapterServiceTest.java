@@ -1,6 +1,7 @@
 package com.quiz.chapter;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowCallbackHandler;
 
@@ -93,5 +94,49 @@ class ChapterServiceTest {
         assertThat(info.get("parentId")).isEqualTo(10);
         assertThat(info.get("virtual")).isEqualTo(true);
         assertThat(info.get("code")).isEqualTo("A1-综合");
+    }
+
+    @Test
+    void treeAllHasBoundedCacheableAndControllerFiltersSubjectInMemory() throws Exception {
+        var method = ChapterService.class.getMethod("treeAll");
+        var cacheable = method.getAnnotation(org.springframework.cache.annotation.Cacheable.class);
+        assertThat(cacheable).isNotNull();
+        assertThat(cacheable.value()).containsExactly("chapterTree");
+        assertThat(cacheable.key()).isEqualTo("'all'");
+        assertThat(cacheable.unless()).contains("isEmpty()");
+
+        ChapterRepository repo = mock(ChapterRepository.class);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(repo.findByDeletedFalseOrderBySubjectIdAscItemOrderAscIdAsc()).thenReturn(List.of(
+                ch(10, 4, null, "A1", "理论章", 1, 1),
+                ch(20, 5, null, "S1", "实操章", 1, 1)
+        ));
+        doNothing().when(jdbc).query(anyString(), any(RowCallbackHandler.class));
+
+        ChapterService service = new ChapterService(repo, jdbc);
+        ChapterController controller = new ChapterController(service);
+
+        assertThat(controller.tree(4)).extracting(ChapterNode::code).containsExactly("A1");
+        assertThat(controller.tree(9999)).isEmpty();
+    }
+
+    @Test
+    void oneVirtualRequiresRootLevelAndHandlesNullCode() {
+        ChapterRepository repo = mock(ChapterRepository.class);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        java.util.Map<String, Object> rowWithNullCode = new java.util.HashMap<>();
+        rowWithNullCode.put("id", 10);
+        rowWithNullCode.put("subjectId", 4);
+        rowWithNullCode.put("code", null);
+        rowWithNullCode.put("name", "无编号章");
+        ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
+        when(jdbc.queryForList(sqlCaptor.capture(), eq(10))).thenReturn(List.of(rowWithNullCode));
+
+        ChapterService service = new ChapterService(repo, jdbc);
+        Map<String, Object> info = service.one(-100010);
+
+        assertThat(sqlCaptor.getValue()).contains("level = 1");
+        assertThat(info).isNotNull();
+        assertThat(info.get("code")).isEqualTo("-综合");
     }
 }

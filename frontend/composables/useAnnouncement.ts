@@ -9,8 +9,12 @@ export function useAnnouncement() {
   const loaded = useState<boolean>('announcement_loaded', () => false)
   const api = useApi()
 
+  function isServerEnv(): boolean {
+    return Boolean(import.meta.server) || typeof window === 'undefined'
+  }
+
   async function load(force = false): Promise<Announcement> {
-    if (!import.meta.client) return announcement.value
+    if (isServerEnv()) return announcement.value
     if (loaded.value && !force) return announcement.value
     try {
       const remote = await api.get<Announcement>('/api/announcement')
@@ -19,8 +23,7 @@ export function useAnnouncement() {
       }
       loaded.value = true
     } catch {
-      /* 离线或接口异常时回退内置 ANNOUNCEMENT */
-      loaded.value = true
+      // 离线或接口异常时暂不标记 loaded，保留后续重试机会
     }
     return announcement.value
   }
@@ -30,7 +33,7 @@ export function useAnnouncement() {
   }
 
   function hasSeen(): boolean {
-    if (!import.meta.client) return true
+    if (isServerEnv()) return true
     try {
       const m = marker()
       const stored = localStorage.getItem(SEEN_KEY) ?? ''
@@ -49,7 +52,7 @@ export function useAnnouncement() {
   /** 关闭并记为当天已读 */
   function dismiss() {
     open.value = false
-    if (!import.meta.client) return
+    if (isServerEnv()) return
     try {
       localStorage.setItem(SEEN_KEY, marker())
     } catch {
@@ -57,10 +60,10 @@ export function useAnnouncement() {
     }
   }
 
-  /** 当天未读时自动打开 */
-  async function showIfNew() {
+  /** 当天未读时自动打开；支持在拉取完成前被外部状态取消 */
+  async function showIfNew(canShow: () => boolean = () => true) {
     await load()
-    if (!hasSeen()) open.value = true
+    if (canShow() && !hasSeen()) open.value = true
   }
 
   return { open, announcement, load, hasSeen, show, dismiss, showIfNew }

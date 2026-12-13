@@ -67,6 +67,7 @@ docs/
 | [`sql/schema_review_hardening_20261210.sql`](sql/schema_review_hardening_20261210.sql) | 首轮审查加固：填空分号防呆、改题会话重算 `session_question` 口径对齐、AI 配额上海时区、多选去重判分与高频索引 |
 | [`sql/schema_security_revoke_public_20261210.sql`](sql/schema_security_revoke_public_20261210.sql) | 第二批权限收口：撤销其余历史 `SECURITY DEFINER` 函数对 `PUBLIC` 的默认执行权并仅授予 `quiz_app` |
 | [`sql/schema_query_perf_indexes_20261210.sql`](sql/schema_query_perf_indexes_20261210.sql) | 查询性能优化：补充课程与章节按题型筛选覆盖部分索引 `idx_q_chapter_type_id_ok` / `idx_q_cat_l1_type_id_ok` |
+| [`sql/schema_review_hardening_20261212.sql`](sql/schema_review_hardening_20261212.sql) | 第二轮审查加固：`finish_session`/`submit_answer` 行锁幂等与防重提、多空填空判分、隔离题清理未完结会话、反馈并发锁与邮箱冷却索引 |
 
 ---
 

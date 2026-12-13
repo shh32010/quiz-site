@@ -1,9 +1,12 @@
 package com.quiz.practice;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.quiz.common.BoundedLocalLimiter;
+import com.quiz.common.ClientIpResolver;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.HttpStatus;
@@ -20,9 +23,7 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 游客试做与知识点随堂自测判分：不落库、不进错题本。
@@ -64,15 +65,19 @@ public class GuestController {
     private final ObjectMapper om;
     private final StringRedisTemplate redis;
 
-    /** Redis 不可用时的进程内兜底限流表，按自然日自动清理 */
-    private final ConcurrentHashMap<String, Set<Integer>> localFallback = new ConcurrentHashMap<>();
-    private final Object localFallbackLock = new Object();
-    private volatile String localFallbackDay = "";
+    /** Redis 不可用时的进程内有界兜底限流表，按自然日自动清理且保护已达上限键 */
+    private final BoundedLocalLimiter.BoundedDailySetLimiter localFallback;
 
+    @Autowired
     public GuestController(JdbcTemplate jdbc, ObjectMapper om, StringRedisTemplate redis) {
+        this(jdbc, om, redis, LOCAL_FALLBACK_MAX_KEYS);
+    }
+
+    GuestController(JdbcTemplate jdbc, ObjectMapper om, StringRedisTemplate redis, int localFallbackMaxKeys) {
         this.jdbc = jdbc;
         this.om = om;
         this.redis = redis;
+        this.localFallback = new BoundedLocalLimiter.BoundedDailySetLimiter(localFallbackMaxKeys);
     }
 
     @PostMapping("/answer")
@@ -84,9 +89,21 @@ public class GuestController {
             throw new IllegalArgumentException("questionId 必填");
         }
         String answer = req.answer() == null ? "" : req.answer();
+        if (answer.isBlank()) {
+            throw new IllegalArgumentException("请先作答后再提交");
+        }
         if (answer.length() > MAX_ANSWER_LENGTH) {
             throw new IllegalArgumentException("答案过长");
         }
+
+        // 先校验题目存在且处于可练习状态，避免无效题号白白消耗每日额度
+        List<Map<String, Object>> qRows = jdbc.queryForList(
+                "select qc_grade from t_question where id = ? and not deleted and review_status = 'ok'",
+                req.questionId());
+        if (qRows.isEmpty()) {
+            throw new IllegalArgumentException("题目不存在或已下架");
+        }
+        Object rawQuality = qRows.getFirst().get("qc_grade");
 
         // 分级日配额拦截（放在 judge_answer 之前，防止刷题库答案）
         String limitErr = checkDailyQuota(uid, req.questionId(), request);
@@ -99,9 +116,7 @@ public class GuestController {
                 String.class, req.questionId(), answer);
         try {
             Map<String, Object> result = om.readValue(json, Map.class);
-            String quality = jdbc.queryForObject(
-                    "select qc_grade from t_question where id = ?", String.class, req.questionId());
-            result.put("qcGrade", quality == null ? "" : quality);
+            result.put("qcGrade", rawQuality == null ? "" : rawQuality.toString());
             return ResponseEntity.ok(result);
         } catch (Exception e) {
             throw new IllegalStateException("判分失败");
@@ -115,8 +130,21 @@ public class GuestController {
             if (isUnlimitedOrAdmin(uid)) {
                 return null;
             }
+            // 与正式刷题共用每日 200 题总上限，防止两套接口叠加至 400+ 题
+            Integer practiceUsed = jdbc.queryForObject("""
+                    select count(distinct question_id)
+                      from practice_answer
+                     where user_id = ?
+                       and question_id <> ?
+                       and answered_at >= date_trunc('day', now() at time zone 'Asia/Shanghai') at time zone 'Asia/Shanghai'
+                       and answered_at <  (date_trunc('day', now() at time zone 'Asia/Shanghai') + interval '1 day') at time zone 'Asia/Shanghai'
+                    """, Integer.class, uid, questionId);
+            int remaining = Math.max(0, USER_DAILY_LIMIT - (practiceUsed == null ? 0 : practiceUsed));
+            if (remaining <= 0) {
+                return "今日自测已达 200 题上限，明天再来";
+            }
             String key = "quiz:guest:u:" + uid + ":" + day;
-            return tryAcquire(key, day, questionId, USER_DAILY_LIMIT)
+            return tryAcquire(key, day, questionId, remaining)
                     ? null
                     : "今日自测已达 200 题上限，明天再来";
         }
@@ -158,45 +186,11 @@ public class GuestController {
                 log.warn("Redis 游客限流异常，降级为本地内存限流: {}", e.getMessage());
             }
         }
-        return tryAcquireLocal(key, day, questionId, limit);
+        return localFallback.tryAcquire(key, day, questionId, limit);
     }
 
-    private boolean tryAcquireLocal(String key, String day, int questionId, int limit) {
-        if (!day.equals(localFallbackDay) || localFallback.size() > LOCAL_FALLBACK_MAX_KEYS) {
-            synchronized (localFallbackLock) {
-                if (!day.equals(localFallbackDay) || localFallback.size() > LOCAL_FALLBACK_MAX_KEYS) {
-                    localFallback.clear();
-                    localFallbackDay = day;
-                }
-            }
-        }
-        Set<Integer> seen = localFallback.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet());
-        synchronized (seen) {
-            if (seen.contains(questionId)) {
-                return true;
-            }
-            if (seen.size() >= limit) {
-                return false;
-            }
-            seen.add(questionId);
-            return true;
-        }
-    }
-
-    /** 优先取 nginx 覆盖写入的 X-Real-IP，避免客户端伪造 X-Forwarded-For */
+    /** 仅当请求来自本机环回代理时采信 X-Real-IP，直连时固定取底层 remoteAddr */
     private static String clientIp(HttpServletRequest request) {
-        if (request == null) {
-            return "unknown";
-        }
-        String real = request.getHeader("X-Real-IP");
-        if (real != null && !real.isBlank()) {
-            return truncate(real.trim());
-        }
-        String remote = request.getRemoteAddr();
-        return remote == null || remote.isBlank() ? "unknown" : truncate(remote.trim());
-    }
-
-    private static String truncate(String s) {
-        return s.length() > 64 ? s.substring(0, 64) : s;
+        return ClientIpResolver.resolve(request, "unknown");
     }
 }

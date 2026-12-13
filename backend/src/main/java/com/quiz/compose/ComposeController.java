@@ -27,8 +27,9 @@ public class ComposeController {
     }
 
     @PostMapping("/start")
-    public Map<String, Object> start(@AuthenticationPrincipal UUID uid, @RequestBody StartReq req) {
-        int subject = req.subject() == null ? 4 : req.subject();
+    public Map<String, Object> start(@AuthenticationPrincipal UUID uid,
+                                     @RequestBody(required = false) StartReq req) {
+        int subject = (req == null || req.subject() == null) ? 4 : req.subject();
         return compose.start(uid, subject);
     }
 

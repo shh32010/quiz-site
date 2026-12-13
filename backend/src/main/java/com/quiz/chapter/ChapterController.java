@@ -30,7 +30,7 @@ public class ChapterController {
      */
     @GetMapping("/chapters/tree")
     public List<ChapterNode> tree(@RequestParam(required = false) Integer subject) {
-        return chapterService.tree(subject);
+        return chapterService.filterBySubject(chapterService.treeAll(), subject);
     }
 
     /** 课程级统计：GET /api/courses */

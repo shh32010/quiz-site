@@ -11,11 +11,11 @@ definePageMeta({
 const route = useRoute()
 const id = computed(() => Number(route.params.id))
 const { data, error } = await useFetch<PaperDetailResponse>(() => `/api/papers/${id.value}`)
-const ssrStatus = resolveSsrResourceStatus(Boolean(data.value?.paper), error.value)
+const ssrStatus = computed(() => resolveSsrResourceStatus(Boolean(data.value?.paper), error.value))
 
-if (import.meta.server && ssrStatus) {
+if (import.meta.server && ssrStatus.value) {
   const event = useRequestEvent()
-  if (event) setResponseStatus(event, ssrStatus)
+  if (event) setResponseStatus(event, ssrStatus.value)
 }
 
 useHead(() => ({

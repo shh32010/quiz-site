@@ -1,6 +1,9 @@
 package com.quiz.feedback;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -19,7 +22,10 @@ import java.util.UUID;
 @RequestMapping("/api/feedback")
 public class FeedbackController {
 
-    public record Req(Integer questionId, String type, String content) {}
+    public record Req(
+            Integer questionId,
+            @Size(max = 32, message = "反馈类型过长") String type,
+            @NotBlank(message = "请填写反馈内容") @Size(max = 2000, message = "反馈内容不能超过 2000 字") String content) {}
 
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
@@ -53,7 +59,7 @@ public class FeedbackController {
 
     @PostMapping
     @Transactional
-    public Map<String, Object> submit(@AuthenticationPrincipal UUID uid, @RequestBody Req req) {
+    public Map<String, Object> submit(@AuthenticationPrincipal UUID uid, @Valid @RequestBody Req req) {
         jdbc.queryForObject("select set_config('request.jwt.claim.sub', ?, true)", String.class, uid.toString());
         String json = jdbc.queryForObject(
                 "select submit_feedback(?, ?, ?, ?)::text", String.class,

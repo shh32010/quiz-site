@@ -49,6 +49,7 @@ class QuestionServiceTest {
         verify(jdbc, times(2)).queryForList(sqlCaptor.capture(), any(Object[].class));
         String sql = sqlCaptor.getAllValues().get(1);
         assertThat(sql).contains("e.paper_id = ?");
+        assertThat(sql).contains("select min(e.item_order) from exam_paper_question e");
         assertThat(sql).doesNotContain("e.paper_id = 280");
         assertThat(sql).contains("case when v_question_public.has_image then");
     }
@@ -118,5 +119,17 @@ class QuestionServiceTest {
         assertThat(sql).contains("case when c.level = 3 then c.id end as \"nodeId\"");
         assertThat(sql).contains("q.cat_l1 as \"courseCode\"");
         assertThat(sql).contains("where q.id = ? and not q.deleted");
+    }
+
+    @Test
+    void pageChapterSubtreeExcludesNonLeafL2DirectQuestions() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
+        when(jdbc.queryForList(sqlCaptor.capture(), any(Object[].class))).thenReturn(List.of());
+
+        QuestionService service = new QuestionService(jdbc);
+        service.page(20, null, null, null, null, null, 1, 20);
+
+        assertThat(sqlCaptor.getValue()).contains("not (is_root and level = 2 and has_children)");
     }
 }

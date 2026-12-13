@@ -8,10 +8,12 @@ const props = withDefaults(defineProps<{
   title?: string
   size?: 'sm' | 'md' | 'lg' | 'xl'
   closeOnBackdrop?: boolean
+  zClass?: string
 }>(), {
   title: '',
   size: 'md',
   closeOnBackdrop: true,
+  zClass: 'z-50',
 })
 const emit = defineEmits<{ 'update:modelValue': [value: boolean] }>()
 
@@ -97,7 +99,8 @@ const widths: Record<string, string> = {
 
 <template>
   <Teleport v-if="mounted" to="body">
-    <div v-if="modelValue" class="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
+    <div v-if="modelValue" class="fixed inset-0 flex items-end justify-center bg-black/60 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
+         :class="zClass"
          @click.self="closeOnBackdrop && close()">
       <div ref="dialogRef" class="max-h-[90vh] w-full overflow-hidden rounded-t-2xl border border-line-subtle bg-surface-elevated shadow-xl sm:rounded-2xl"
            :class="widths[size]" role="dialog" aria-modal="true" :aria-label="title">

@@ -2,8 +2,10 @@ package com.quiz.ai;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.quiz.common.BoundedLocalLimiter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -25,7 +27,6 @@ import java.time.ZoneId;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -33,6 +34,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
@@ -83,11 +85,10 @@ public class AiService {
     private final RestClient client;
     private final String apiKey;
     private final String model;
+    private final int dailyGlobalLimit;
 
-    private final ConcurrentHashMap<String, Set<Integer>> localReadFallback = new ConcurrentHashMap<>();
+    private final BoundedLocalLimiter.BoundedDailySetLimiter localReadFallback;
     private final ConcurrentHashMap<String, CompletableFuture<String>> inflight = new ConcurrentHashMap<>();
-    private final Object localReadLock = new Object();
-    private volatile String localReadDay = "";
 
     public AiService(JdbcTemplate jdbc,
                      TransactionTemplate tx,
@@ -96,12 +97,38 @@ public class AiService {
                      @Value("${quiz.ai.base-url:https://api.deepseek.com}") String baseUrl,
                      @Value("${quiz.ai.key:}") String apiKey,
                      @Value("${quiz.ai.model:deepseek-chat}") String model) {
+        this(jdbc, tx, om, redis, baseUrl, apiKey, model, 2000, LOCAL_FALLBACK_MAX_KEYS);
+    }
+
+    @Autowired
+    public AiService(JdbcTemplate jdbc,
+                     TransactionTemplate tx,
+                     ObjectMapper om,
+                     StringRedisTemplate redis,
+                     @Value("${quiz.ai.base-url:https://api.deepseek.com}") String baseUrl,
+                     @Value("${quiz.ai.key:}") String apiKey,
+                     @Value("${quiz.ai.model:deepseek-chat}") String model,
+                     @Value("${quiz.ai.daily-global-limit:2000}") int dailyGlobalLimit) {
+        this(jdbc, tx, om, redis, baseUrl, apiKey, model, dailyGlobalLimit, LOCAL_FALLBACK_MAX_KEYS);
+    }
+
+    AiService(JdbcTemplate jdbc,
+              TransactionTemplate tx,
+              ObjectMapper om,
+              StringRedisTemplate redis,
+              String baseUrl,
+              String apiKey,
+              String model,
+              int dailyGlobalLimit,
+              int localReadMaxKeys) {
         this.jdbc = jdbc;
         this.tx = tx;
         this.om = om;
         this.redis = redis;
         this.apiKey = apiKey;
         this.model = model;
+        this.dailyGlobalLimit = dailyGlobalLimit;
+        this.localReadFallback = new BoundedLocalLimiter.BoundedDailySetLimiter(localReadMaxKeys);
 
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(5000);
@@ -144,6 +171,7 @@ public class AiService {
             throw new IllegalStateException("AI 答疑未配置密钥");
         }
 
+        AtomicReference<String> fingerprintRef = new AtomicReference<>();
         FlightOutcome outcome = executeSingleFlight(
                 questionId + ":" + cacheMode,
                 uid,
@@ -152,22 +180,12 @@ public class AiService {
                     return lateHit == null ? null : String.valueOf(lateHit.get("content"));
                 },
                 () -> tx.execute(status -> {
-                    List<Map<String, Object>> rows = isGuide
-                            ? jdbc.queryForList("""
-                                    select stem, option_json
-                                      from t_question
-                                     where id = ? and not deleted and review_status = 'ok'
-                                    """, questionId)
-                            : jdbc.queryForList("""
-                                    select stem, option_json, analysis
-                                      from t_question
-                                     where id = ? and not deleted and review_status = 'ok'
-                                    """, questionId);
-                    if (rows.isEmpty()) {
+                    Map<String, Object> q = loadQuestionSnapshot(questionId, !isGuide, false);
+                    if (q == null) {
                         throw new IllegalArgumentException("题目不存在或已下架");
                     }
+                    fingerprintRef.set(questionFingerprint(q, !isGuide, false));
                     takeQuotaInTx(uid);
-                    Map<String, Object> q = rows.getFirst();
                     String base = "题干：\n" + q.get("stem")
                             + "\n\n选项：\n" + (q.get("option_json") == null ? "（无）" : q.get("option_json"));
                     if (isGuide) {
@@ -176,11 +194,20 @@ public class AiService {
                     return base + "\n\n官方解析：\n" + (q.get("analysis") == null ? "（无）" : q.get("analysis"));
                 }),
                 isGuide ? SYS_GUIDE : SYS_EXPLAIN,
-                (content, usedModel) -> jdbc.update("""
-                        insert into ai_explain_cache (question_id, mode, answer_md, model)
-                        values (?,?,?,?)
-                        on conflict (question_id, mode) do update set answer_md = excluded.answer_md, model = excluded.model
-                        """, questionId, cacheMode, content, usedModel)
+                (content, usedModel) -> {
+                    Map<String, Object> latest = loadQuestionSnapshot(questionId, !isGuide, false);
+                    String expectedFp = fingerprintRef.get();
+                    if (latest == null || expectedFp == null
+                            || !expectedFp.equals(questionFingerprint(latest, !isGuide, false))) {
+                        log.warn("题目在 AI 生成期间已变更或下架，跳过写入缓存 [questionId={}, mode={}]", questionId, cacheMode);
+                        return;
+                    }
+                    jdbc.update("""
+                            insert into ai_explain_cache (question_id, mode, answer_md, model)
+                            values (?,?,?,?)
+                            on conflict (question_id, mode) do update set answer_md = excluded.answer_md, model = excluded.model
+                            """, questionId, cacheMode, content, usedModel);
+                }
         );
 
         return Map.of("content", outcome.content(), "cached", outcome.cached(), "model", model);
@@ -228,33 +255,69 @@ public class AiService {
             throw new IllegalStateException("AI 未配置密钥");
         }
 
+        AtomicReference<String> fingerprintRef = new AtomicReference<>();
         FlightOutcome outcome = executeSingleFlight(
                 questionId + ":variant",
                 uid,
                 () -> readVariantCache(questionId),
                 () -> tx.execute(status -> {
-                    List<Map<String, Object>> rows = jdbc.queryForList("""
-                            select stem, option_json, analysis, correct
-                              from t_question
-                             where id = ? and not deleted and review_status = 'ok'
-                            """, questionId);
-                    if (rows.isEmpty()) {
+                    Map<String, Object> q = loadQuestionSnapshot(questionId, true, true);
+                    if (q == null) {
                         throw new IllegalArgumentException("题目不存在或已下架");
                     }
+                    fingerprintRef.set(questionFingerprint(q, true, true));
                     takeQuotaInTx(uid);
-                    Map<String, Object> q = rows.getFirst();
                     return "原题：\n" + q.get("stem")
                             + "\n选项：" + (q.get("option_json") == null ? "（无）" : q.get("option_json"))
                             + "\n答案：" + q.get("correct")
                             + "\n解析：" + (q.get("analysis") == null ? "（无）" : q.get("analysis"));
                 }),
                 SYS_VARIANT,
-                (content, usedModel) -> jdbc.update("""
-                        insert into ai_explain_cache (question_id, mode, answer_md, model) values (?, 'variant', ?, ?)
-                        on conflict (question_id, mode) do update set answer_md = excluded.answer_md, model = excluded.model
-                        """, questionId, content, usedModel)
+                (content, usedModel) -> {
+                    String normalized = normalizeValidVariantJson(content);
+                    if (normalized == null) {
+                        log.warn("变式题模型返回非合法 JSON，跳过写入缓存 [questionId={}]", questionId);
+                        return;
+                    }
+                    Map<String, Object> latest = loadQuestionSnapshot(questionId, true, true);
+                    String expectedFp = fingerprintRef.get();
+                    if (latest == null || expectedFp == null
+                            || !expectedFp.equals(questionFingerprint(latest, true, true))) {
+                        log.warn("题目在变式题生成期间已变更或下架，跳过写入缓存 [questionId={}]", questionId);
+                        return;
+                    }
+                    jdbc.update("""
+                            insert into ai_explain_cache (question_id, mode, answer_md, model) values (?, 'variant', ?, ?)
+                            on conflict (question_id, mode) do update set answer_md = excluded.answer_md, model = excluded.model
+                            """, questionId, normalized, usedModel);
+                }
         );
         return Map.of("content", outcome.content(), "cached", outcome.cached());
+    }
+
+    private Map<String, Object> loadQuestionSnapshot(int questionId, boolean includeAnalysis, boolean includeCorrect) {
+        String cols = "stem, option_json"
+                + (includeAnalysis ? ", analysis" : "")
+                + (includeCorrect ? ", correct" : "");
+        List<Map<String, Object>> rows = jdbc.queryForList("""
+                select %s
+                  from t_question
+                 where id = ? and not deleted and review_status = 'ok'
+                """.formatted(cols), questionId);
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    private static String questionFingerprint(Map<String, Object> q, boolean includeAnalysis, boolean includeCorrect) {
+        StringBuilder sb = new StringBuilder()
+                .append(q.get("stem")).append('\0')
+                .append(q.get("option_json"));
+        if (includeAnalysis) {
+            sb.append('\0').append(q.get("analysis"));
+        }
+        if (includeCorrect) {
+            sb.append('\0').append(q.get("correct"));
+        }
+        return sha256Prefix(sb.toString());
     }
 
     private String readVariantCache(int questionId) {
@@ -310,7 +373,7 @@ public class AiService {
                     String content;
                     try {
                         content = callModel(systemPrompt, userPrompt);
-                    } catch (RuntimeException modelEx) {
+                    } catch (Throwable modelEx) {
                         refundQuotaSafely(uid);
                         inflight.remove(flightKey, future);
                         future.completeExceptionally(modelEx);
@@ -324,12 +387,12 @@ public class AiService {
                     inflight.remove(flightKey, future);
                     future.complete(content);
                     return new FlightOutcome(content, false);
-                } catch (RuntimeException e) {
+                } catch (Throwable t) {
                     inflight.remove(flightKey, future);
                     if (!future.isDone()) {
-                        future.completeExceptionally(e);
+                        future.completeExceptionally(t);
                     }
-                    throw e;
+                    throw t;
                 } finally {
                     inflight.remove(flightKey, future);
                 }
@@ -345,6 +408,9 @@ public class AiService {
                 }
                 if (cause instanceof RuntimeException re) {
                     throw re;
+                }
+                if (cause instanceof Error err) {
+                    throw err;
                 }
                 throw new IllegalStateException("AI 服务暂时不可用，请稍后重试");
             } catch (InterruptedException ie) {
@@ -414,30 +480,14 @@ public class AiService {
                         String.valueOf(DAILY_READ_DISTINCT_LIMIT),
                         String.valueOf(READ_QUOTA_TTL.toSeconds())
                 );
-                return Long.valueOf(1L).equals(ok);
+                if (ok != null) {
+                    return Long.valueOf(1L).equals(ok);
+                }
             } catch (Exception e) {
                 log.warn("Redis AI 阅读限流异常，降级为本地内存限流: {}", e.getMessage());
             }
         }
-        if (!day.equals(localReadDay) || localReadFallback.size() > LOCAL_FALLBACK_MAX_KEYS) {
-            synchronized (localReadLock) {
-                if (!day.equals(localReadDay) || localReadFallback.size() > LOCAL_FALLBACK_MAX_KEYS) {
-                    localReadFallback.clear();
-                    localReadDay = day;
-                }
-            }
-        }
-        Set<Integer> seen = localReadFallback.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet());
-        synchronized (seen) {
-            if (seen.contains(questionId)) {
-                return true;
-            }
-            if (seen.size() >= DAILY_READ_DISTINCT_LIMIT) {
-                return false;
-            }
-            seen.add(questionId);
-            return true;
-        }
+        return localReadFallback.tryAcquire(key, day, questionId, DAILY_READ_DISTINCT_LIMIT);
     }
 
     private static final String SYS_WEEKLY = """
@@ -479,20 +529,52 @@ public class AiService {
             throw new IllegalStateException("AI 未配置密钥");
         }
 
-        tx.execute(status -> {
-            takeQuotaInTx(uid);
-            return null;
-        });
+        // 同一用户同批错题并发点击周报时合并单飞，防止重复扣费与重复调模型
+        FlightOutcome outcome = executeSingleFlight(
+                "weekly:" + cacheKey,
+                uid,
+                () -> null,
+                () -> tx.execute(status -> {
+                    takeQuotaInTx(uid);
+                    return prompt;
+                }),
+                SYS_WEEKLY,
+                (content, usedModel) -> writeWeeklyCache(cacheKey, content)
+        );
+        return Map.of("content", outcome.content(), "count", wrongs.size(), "cached", outcome.cached());
+    }
 
-        String content;
-        try {
-            content = callModel(SYS_WEEKLY, prompt);
-        } catch (RuntimeException e) {
-            refundQuotaSafely(uid);
-            throw e;
+    /** 校验并规范化变式题模型输出：剥离可选 Markdown 代码围栏，确认包含非空 stem 与 answer 的 JSON 对象 */
+    private String normalizeValidVariantJson(String raw) {
+        if (raw == null) {
+            return null;
         }
-        writeWeeklyCache(cacheKey, content);
-        return Map.of("content", content, "count", wrongs.size(), "cached", false);
+        String trimmed = raw.trim();
+        if (trimmed.startsWith("```")) {
+            int firstNl = trimmed.indexOf('\n');
+            if (firstNl < 0) {
+                return null;
+            }
+            trimmed = trimmed.substring(firstNl + 1).trim();
+            if (trimmed.endsWith("```")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 3).trim();
+            }
+        }
+        try {
+            JsonNode tree = om.readTree(trimmed);
+            if (tree == null || !tree.isObject()) {
+                return null;
+            }
+            JsonNode stem = tree.path("stem");
+            JsonNode answer = tree.path("answer");
+            if (!stem.isTextual() || stem.asText().isBlank()
+                    || !answer.isTextual() || answer.asText().isBlank()) {
+                return null;
+            }
+            return om.writeValueAsString(tree);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private String weeklyCacheKey(UUID uid, String prompt) {
@@ -523,8 +605,18 @@ public class AiService {
         }
     }
 
-    /** 在当前事务内绑定用户并扣减当日 AI 配额；超限时转成友好提示 */
+    /** 在当前事务内先校验全站当日总预算熔断，再绑定用户并扣减个人当日 AI 配额 */
     private void takeQuotaInTx(UUID uid) {
+        if (dailyGlobalLimit > 0) {
+            Integer globalUsed = jdbc.queryForObject("""
+                    select coalesce(sum(cnt), 0)
+                      from ai_usage
+                     where day = (now() at time zone 'Asia/Shanghai')::date
+                    """, Integer.class);
+            if (globalUsed != null && globalUsed >= dailyGlobalLimit) {
+                throw new IllegalStateException("今日全站 AI 答疑额度已达上限，请明日再试");
+            }
+        }
         jdbc.queryForObject("select set_config('request.jwt.claim.sub', ?, true)", String.class, uid.toString());
         try {
             jdbc.queryForObject("select ai_quota_take(50)", Integer.class);

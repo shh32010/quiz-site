@@ -71,12 +71,17 @@ public class StatsController {
         if (query >= 0) path = path.substring(0, query);
         int hash = path.indexOf('#');
         if (hash >= 0) path = path.substring(0, hash);
+        // 折叠连续斜杠并按小写拦截敏感前缀，防 //admin / /ADMIN 或带重置令牌路径被采样入库
+        path = path.replaceAll("/{2,}", "/");
         if (!path.startsWith("/") || path.length() > 200) {
             return null;
         }
-        if (path.startsWith("/api/") || path.startsWith("/_nuxt") || path.startsWith("/qimg/")
-                || path.equals("/admin") || path.startsWith("/admin/")
-                || path.startsWith("/verify-email")) {
+        String lower = path.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("/api/") || lower.startsWith("/_nuxt") || lower.startsWith("/qimg/")
+                || lower.equals("/admin") || lower.startsWith("/admin/")
+                || lower.startsWith("/verify-email")
+                || lower.equals("/reset") || lower.startsWith("/reset/")
+                || lower.equals("/forgot") || lower.startsWith("/forgot/")) {
             return null;
         }
         return path.matches("^/[A-Za-z0-9/_-]*$") ? path : null;

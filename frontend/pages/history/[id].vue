@@ -40,28 +40,32 @@ function openLightbox(a: PracticeHistoryAnswerRow, i: number) {
   lightboxOpen.value = true
 }
 
+let loadSeq = 0
+
 async function load(p = page.value) {
   const sid = sessionId.value
   if (!Number.isFinite(sid) || sid <= 0) {
+    loadSeq += 1
     error.value = '无效的练习记录编号'
     loading.value = false
     return
   }
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   try {
     const r = await api.get<PracticeHistoryDetailResponse>(`/api/practice/history/${sid}?page=${p}&size=${size}`)
-    if (sessionId.value !== sid) return
+    if (seq !== loadSeq || sessionId.value !== sid) return
     session.value = r.session
     // 预计算图片数组，避免模板里每行重复 split
     rows.value = (r.rows ?? []).map(row => ({ ...row, images: imgs(row) }))
     total.value = r.total ?? 0
     page.value = r.page ?? p
   } catch (e: unknown) {
-    if (sessionId.value !== sid) return
+    if (seq !== loadSeq || sessionId.value !== sid) return
     error.value = e instanceof Error ? e.message : '加载失败'
   } finally {
-    if (sessionId.value === sid) loading.value = false
+    if (seq === loadSeq && sessionId.value === sid) loading.value = false
   }
 }
 

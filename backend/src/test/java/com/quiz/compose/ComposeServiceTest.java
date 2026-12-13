@@ -99,5 +99,36 @@ class ComposeServiceTest {
         // 统计查询必须同时过滤已删除章节与大纲标准分值
         assertThat(countSql).contains("not deleted");
         assertThat(countSql).contains("q.score = case");
+        assertThat(countSql).contains("not (is_root and level = 2 and has_children)");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void startChapterDeduplicatesPickedQuestionsBeforeInsertingSessionQuestions() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UUID uid = UUID.randomUUID();
+
+        when(jdbc.queryForList(contains("from t_chapter where id = ? and not deleted"), eq(10)))
+                .thenReturn(List.of(Map.of("subject_id", 4, "level", 2)));
+        when(jdbc.queryForObject(contains("count(*)"), eq(Integer.class), any(Object[].class)))
+                .thenReturn(3);
+        // 模拟某桶与补齐抽题返回重复题号 301
+        when(jdbc.queryForList(contains("order by exists"), eq(Integer.class), any(Object[].class)))
+                .thenReturn(List.of(301, 301))
+                .thenReturn(List.of(302))
+                .thenReturn(List.of(303));
+        when(jdbc.queryForObject(contains("insert into practice_session"), eq(Long.class), eq(uid), eq(10)))
+                .thenReturn(602L);
+
+        ComposeService service = new ComposeService(jdbc);
+        Map<String, Object> res = service.startChapter(uid, 10, 40, null);
+
+        assertThat(res.get("count")).isEqualTo(3);
+        ArgumentCaptor<List<Object[]>> batchCaptor = ArgumentCaptor.forClass(List.class);
+        verify(jdbc).batchUpdate(startsWith("insert into session_question"), batchCaptor.capture());
+        List<Object[]> rows = batchCaptor.getValue();
+        assertThat(rows).hasSize(3);
+        assertThat(rows.stream().map(r -> (Integer) r[2])).containsExactly(301, 302, 303);
+        assertThat(rows.stream().map(r -> (Integer) r[1])).containsExactly(1, 2, 3);
     }
 }

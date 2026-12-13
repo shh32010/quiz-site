@@ -31,7 +31,7 @@ public class KnowledgeController {
     /** 大纲树 + 知识点数：GET /api/knowledge/tree?subject=4 */
     @GetMapping("/tree")
     public List<KnowledgeNode> tree(@RequestParam(required = false) Integer subject) {
-        return service.tree(subject);
+        return service.filterBySubject(service.treeAll(), subject);
     }
 
     /** 某章节子树下的知识点：GET /api/knowledge?chapter=1&q=关键字 */

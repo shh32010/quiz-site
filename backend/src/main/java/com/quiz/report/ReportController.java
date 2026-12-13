@@ -76,11 +76,12 @@ public class ReportController {
     public Map<String, Object> report(@AuthenticationPrincipal UUID uid) {
         Map<String, Object> summary = jdbc.queryForMap("""
                 select count(*)                                            as "answered",
-                       count(*) filter (where is_correct)                  as "correct",
-                       count(distinct (answered_at at time zone 'Asia/Shanghai')::date) as "activeDays",
-                       coalesce(sum(score_got), 0)                         as "score"
-                  from practice_answer
-                 where user_id = ? and deleted_at is null
+                       count(*) filter (where pa.is_correct)               as "correct",
+                       count(distinct (pa.answered_at at time zone 'Asia/Shanghai')::date) as "activeDays",
+                       coalesce(sum(pa.score_got), 0)                      as "score"
+                  from practice_answer pa
+                  join t_question q on q.id = pa.question_id and not q.deleted and q.review_status = 'ok'
+                 where pa.user_id = ? and pa.deleted_at is null
                 """, uid);
 
         List<Map<String, Object>> recent = jdbc.queryForList("""
@@ -96,8 +97,10 @@ public class ReportController {
 
         Map<String, Object> wrong = jdbc.queryForMap("""
                 select count(*) as "total",
-                       count(*) filter (where not resolved) as "pending"
-                  from wrong_question where user_id = ? and deleted_at is null
+                       count(*) filter (where not w.resolved) as "pending"
+                  from wrong_question w
+                  join t_question q on q.id = w.question_id and not q.deleted and q.review_status = 'ok'
+                 where w.user_id = ? and w.deleted_at is null
                 """, uid);
 
         // 单次递归 CTE 同时查出章级与节级明细，避免两次重复扫描整棵章节树与作答表
@@ -132,8 +135,8 @@ public class ReportController {
         List<Map<String, Object>> sections = new ArrayList<>();
 
         for (Map<String, Object> r : rawRows) {
-            String chCode = (String) r.get("chapterCode");
-            String chName = (String) r.get("chapterName");
+            String chCode = r.get("chapterCode") == null ? "" : String.valueOf(r.get("chapterCode"));
+            String chName = r.get("chapterName") == null ? "" : String.valueOf(r.get("chapterName"));
             long total = ((Number) r.get("total")).longValue();
             long correct = ((Number) r.get("correct")).longValue();
 
@@ -175,7 +178,7 @@ public class ReportController {
                        round(100.0 * count(*) filter (where pa.is_correct) / count(*)) as "accuracy",
                        round(100.0 * count(*) filter (where pa.is_correct) / count(*)) as "rate"
                   from practice_answer pa
-                  join t_question q on q.id = pa.question_id and not q.deleted
+                  join t_question q on q.id = pa.question_id and not q.deleted and q.review_status = 'ok'
                   join t_chapter c on c.id = q.chapter_id and c.level = 3 and not c.deleted
                  where pa.user_id = ? and pa.deleted_at is null
                  group by c.id, c.parent_id, c.code, c.name

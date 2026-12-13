@@ -18,6 +18,7 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executor;
@@ -33,6 +34,7 @@ public class EmailVerificationService {
     private static final Logger log = LoggerFactory.getLogger(EmailVerificationService.class);
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final int TOKEN_HOURS = 24;
+    private static final int MAX_DAILY_EMAILS_PER_ADDRESS = 5;
 
     private record IssuedToken(String raw, String hash) {}
 
@@ -65,17 +67,39 @@ public class EmailVerificationService {
         if (email == null || email.isBlank()) {
             return false;
         }
+        String normEmail = email.trim().toLowerCase(Locale.ROOT);
         IssuedToken issued = inTx(() -> {
-            // 用户级事务互斥锁，防止并发请求同时越过 60 秒冷却互踩旧令牌
-            jdbc.queryForList("select pg_advisory_xact_lock(hashtextextended('email_verify:' || ?, 0))",
-                    profileId.toString());
-            Integer recent = jdbc.queryForObject("""
+            // 按固定字典序同时锁定「用户」与「目标邮箱」，防止多账号向同一外部邮箱并发轰炸与互锁死锁
+            String emailLockKey = "email_target:" + normEmail;
+            String userLockKey = "email_verify:" + profileId;
+            if (emailLockKey.compareTo(userLockKey) <= 0) {
+                jdbc.queryForList("select pg_advisory_xact_lock(hashtextextended('email_target:' || ?, 0))", normEmail);
+                jdbc.queryForList("select pg_advisory_xact_lock(hashtextextended('email_verify:' || ?, 0))", profileId.toString());
+            } else {
+                jdbc.queryForList("select pg_advisory_xact_lock(hashtextextended('email_verify:' || ?, 0))", profileId.toString());
+                jdbc.queryForList("select pg_advisory_xact_lock(hashtextextended('email_target:' || ?, 0))", normEmail);
+            }
+            Integer recentByUser = jdbc.queryForObject("""
                     select count(*) from email_verification_token
                      where profile_id = ? and created_at > now() - interval '60 seconds'
                     """, Integer.class, profileId);
-            if (recent != null && recent > 0) {
+            Integer recentByEmail = jdbc.queryForObject("""
+                    select count(*) from email_verification_token
+                     where lower(email) = ? and created_at > now() - interval '60 seconds'
+                    """, Integer.class, normEmail);
+            if ((recentByUser != null && recentByUser > 0) || (recentByEmail != null && recentByEmail > 0)) {
                 if (throwOnCooldown) {
                     throw new IllegalStateException("验证邮件发送过于频繁，请稍后再试");
+                }
+                return null;
+            }
+            Integer dailyByEmail = jdbc.queryForObject("""
+                    select count(*) from email_verification_token
+                     where lower(email) = ? and created_at > now() - interval '24 hours'
+                    """, Integer.class, normEmail);
+            if (dailyByEmail != null && dailyByEmail >= MAX_DAILY_EMAILS_PER_ADDRESS) {
+                if (throwOnCooldown) {
+                    throw new IllegalStateException("该邮箱今日验证邮件发送次数已达上限，请明天再试");
                 }
                 return null;
             }
@@ -90,7 +114,7 @@ public class EmailVerificationService {
             jdbc.update("""
                     insert into email_verification_token(profile_id, token_hash, email, expires_at)
                     values (?, ?, ?, now() + interval '%d hours')
-                    """.formatted(TOKEN_HOURS), profileId, hash, email);
+                    """.formatted(TOKEN_HOURS), profileId, hash, normEmail);
             return new IssuedToken(raw, hash);
         });
 
@@ -102,7 +126,7 @@ public class EmailVerificationService {
         mailExecutor.execute(() -> {
             boolean ok = false;
             try {
-                ok = mail.sendVerificationLink(email, nickname, issued.raw());
+                ok = mail.sendVerificationLink(normEmail, nickname, issued.raw());
             } catch (Exception e) {
                 log.warn("异步发送邮箱验证邮件异常: {}", e.getMessage());
             }
@@ -207,6 +231,17 @@ public class EmailVerificationService {
             if (updated == 0) {
                 throw new IllegalArgumentException("验证链接已失效（邮箱已变更），请重新发送");
             }
+            // 清理其他账号上尚未验证的同一历史邮箱与待验证邮箱残留，防止遗留脏数据
+            jdbc.update("""
+                    update profiles
+                       set email = case when not coalesce(email_verified, false) and lower(email) = lower(?) then null else email end,
+                           pending_email = case when lower(pending_email) = lower(?) then null else pending_email end
+                     where id <> ?
+                       and (
+                         (not coalesce(email_verified, false) and lower(email) = lower(?))
+                         or lower(pending_email) = lower(?)
+                       )
+                    """, email, email, profileId, email, email);
         } catch (DataIntegrityViolationException e) {
             throw new IllegalArgumentException("该邮箱已被其他账号使用");
         }

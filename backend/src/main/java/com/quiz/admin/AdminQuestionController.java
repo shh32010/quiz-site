@@ -342,9 +342,31 @@ public class AdminQuestionController {
 
         List<String> cleared = new ArrayList<>();
         if ("all".equalsIgnoreCase(ns)) {
-            clearAllBusinessCaches();
-            cleared.addAll(BUSINESS_CACHES);
-            cleared.add("announcementMemory");
+            List<String> failed = new ArrayList<>();
+            for (String name : BUSINESS_CACHES) {
+                try {
+                    Cache c = cacheManager.getCache(name);
+                    if (c != null) {
+                        c.clear();
+                    }
+                    cleared.add(name);
+                } catch (Exception e) {
+                    log.warn("手动刷新缓存命名空间 {} 失败: {}", name, e.getMessage());
+                    failed.add(name);
+                }
+            }
+            if (announcementController != null) {
+                try {
+                    announcementController.clearMemoryCache();
+                    cleared.add("announcementMemory");
+                } catch (Exception e) {
+                    log.warn("手动刷新公告内存缓存失败: {}", e.getMessage());
+                    failed.add("announcementMemory");
+                }
+            }
+            if (!failed.isEmpty()) {
+                throw new IllegalStateException("部分缓存刷新失败：" + String.join(", ", failed));
+            }
         } else if (BUSINESS_CACHES.contains(ns)) {
             Cache c = cacheManager.getCache(ns);
             if (c != null) {

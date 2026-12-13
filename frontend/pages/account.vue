@@ -12,6 +12,7 @@ const password = ref('')
 const msg = ref('')
 const error = ref('')
 const loading = ref(false)
+const confirming = ref(false)
 const resending = ref(false)
 const remind = computed(() =>
   String(route.query.bind ?? '') === '1' || String(route.query.verify ?? '') === '1')
@@ -34,6 +35,7 @@ async function load() {
 }
 
 async function save() {
+  if (loading.value || confirming.value) return
   msg.value = ''
   error.value = ''
   const value = email.value.trim()
@@ -41,23 +43,31 @@ async function save() {
     error.value = '邮箱格式不正确'
     return
   }
-  if (!password.value) {
+  const currentPassword = password.value
+  if (!currentPassword) {
     error.value = '请输入当前密码确认'
     return
   }
-  if (!value && !(await ask({
-    title: '解绑邮箱',
-    message: '解绑后将无法自助找回密码，确定继续？',
-    confirmText: '解绑',
-    danger: true,
-  }))) {
-    return
+  if (!value) {
+    confirming.value = true
+    let ok = false
+    try {
+      ok = await ask({
+        title: '解绑邮箱',
+        message: '解绑后将无法自助找回密码，确定继续？',
+        confirmText: '解绑',
+        danger: true,
+      })
+    } finally {
+      confirming.value = false
+    }
+    if (!ok) return
   }
   loading.value = true
   try {
     const r = await api.post<{
       email: string; emailVerified?: boolean; pendingEmail?: string; mailSent?: boolean
-    }>('/api/auth/email', { email: value, password: password.value })
+    }>('/api/auth/email', { email: value, password: currentPassword })
     password.value = ''
     if (r.pendingEmail) {
       // 新邮箱先进入待验证状态，点击邮件里的链接后才生效
@@ -186,7 +196,7 @@ onMounted(load)
                class="w-full rounded-lg border border-line-strong bg-surface-card text-fg-primary outline-none focus:border-brand px-3 py-2 text-sm" />
         <p v-if="error" class="text-sm text-danger-fg">{{ error }}</p>
         <p v-if="msg" class="rounded-lg border border-success-border bg-success-bg px-3 py-2 text-sm text-success-fg">{{ msg }}</p>
-        <button type="submit" :disabled="loading"
+        <button type="submit" :disabled="loading || confirming"
                 class="w-full rounded-lg bg-brand py-2 text-sm font-medium text-white disabled:opacity-50">
           {{ loading ? '保存中…' : '保存' }}
         </button>

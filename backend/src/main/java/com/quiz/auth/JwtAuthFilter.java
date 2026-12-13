@@ -4,6 +4,9 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -20,6 +23,8 @@ import java.util.List;
  */
 @Component
 public class JwtAuthFilter extends OncePerRequestFilter {
+
+    private static final Logger log = LoggerFactory.getLogger(JwtAuthFilter.class);
 
     private final JwtService jwtService;
     private final JdbcTemplate jdbc;
@@ -57,9 +62,16 @@ public class JwtAuthFilter extends OncePerRequestFilter {
      * 角色变更或账号停用立即生效，用户不存在、已停用或版本不一致均视为未登录。
      */
     private String currentRole(JwtService.TokenInfo info) {
-        List<java.util.Map<String, Object>> rows = jdbc.queryForList(
-                "select role, coalesce(token_version, 0) as ver, coalesce(disabled, false) as disabled from profiles where id = ?",
-                info.uid());
+        List<java.util.Map<String, Object>> rows;
+        try {
+            rows = jdbc.queryForList(
+                    "select role, coalesce(token_version, 0) as ver, coalesce(disabled, false) as disabled from profiles where id = ?",
+                    info.uid());
+        } catch (DataAccessException e) {
+            // 数据库瞬时故障时降级为未认证放行，避免公开已缓存接口被连带返回 500
+            log.warn("JWT 校验查库异常，降级为未认证放行: {}", e.getMessage());
+            return null;
+        }
         if (rows.isEmpty()) {
             return null;
         }

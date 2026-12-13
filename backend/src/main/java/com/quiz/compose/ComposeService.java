@@ -165,15 +165,15 @@ public class ComposeService {
 
         if (typeFilter != null) {
             // 明确指定题型：只抽该题型，不做大纲配比
-            picked.addAll(pickChapterQuestions(uid, subject, chapterId, typeFilter, target, picked));
+            appendUnique(picked, pickChapterQuestions(uid, subject, chapterId, typeFilter, target, picked));
         } else {
             // 按大纲题型配比分配名额；题型不足的部分后面用其他题型补齐
             for (Map.Entry<Integer, Integer> e : allocateTypes(subject, target).entrySet()) {
-                picked.addAll(pickChapterQuestions(uid, subject, chapterId, e.getKey(), e.getValue(), picked));
+                appendUnique(picked, pickChapterQuestions(uid, subject, chapterId, e.getKey(), e.getValue(), picked));
             }
             int deficit = target - picked.size();
             if (deficit > 0) {
-                picked.addAll(pickChapterQuestions(uid, subject, chapterId, null, deficit, picked));
+                appendUnique(picked, pickChapterQuestions(uid, subject, chapterId, null, deficit, picked));
             }
         }
 
@@ -196,12 +196,18 @@ public class ComposeService {
                 "chapterId", chapterId, "requested", n, "shortfall", n - picked.size());
     }
 
-    /** 未删除章节子树递归 CTE（统计与抽题统一口径） */
+    /** 未删除章节子树递归 CTE（排除二级非叶子节点自身直属题，与章节树虚拟综合节点口径互斥守恒） */
     private static final String CHAPTER_SUBTREE_CTE = """
-            with recursive sub as (
-              select id from t_chapter where id = ? and not deleted
+            with recursive sub_raw as (
+              select id, level, true as is_root,
+                     exists (select 1 from t_chapter ch where ch.parent_id = t_chapter.id and not ch.deleted) as has_children
+                from t_chapter where id = ? and not deleted
               union all
-              select c.id from t_chapter c join sub s on c.parent_id = s.id where not c.deleted
+              select c.id, c.level, false as is_root, false as has_children
+                from t_chapter c join sub_raw s on c.parent_id = s.id where not c.deleted
+            ),
+            sub as (
+              select id from sub_raw where not (is_root and level = 2 and has_children)
             )
             """;
 
@@ -335,8 +341,13 @@ public class ComposeService {
                 Integer.class,
                 uid, subject, type, codes, count, difficult,
                 into.isEmpty() ? null : into.toArray(new Integer[0]));
+        appendUnique(into, got);
+    }
+
+    /** 按抽题顺序去重追加，避免同会话写入重复 question_id */
+    private static void appendUnique(List<Integer> into, List<Integer> got) {
         for (Integer id : got) {
-            if (!into.contains(id)) {
+            if (id != null && !into.contains(id)) {
                 into.add(id);
             }
         }

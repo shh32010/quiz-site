@@ -3,7 +3,7 @@ const { state, answer } = useConfirmHost()
 </script>
 
 <template>
-  <UiModal :model-value="Boolean(state)" :title="state?.title || '请确认'" size="sm"
+  <UiModal :model-value="Boolean(state)" :title="state?.title || '请确认'" size="sm" z-class="z-[80]"
            @update:model-value="answer(false)">
     <p class="whitespace-pre-wrap text-sm leading-6 text-fg-secondary">{{ state?.message }}</p>
     <template #footer>

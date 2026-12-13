@@ -10,7 +10,7 @@ $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
 $trigger = New-ScheduledTaskTrigger -Daily -At 04:00
 # 笔记本用电池时也允许备份，避免任务一直排队
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RunOnlyIfNetworkAvailable `
-    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2)
 Register-ScheduledTask -TaskName 'QuizBackupPull' -Action $action -Trigger $trigger `
     -Settings $settings -Description '每天从阿里云拉取题库备份（数据库每日，图片仅新增时）' -Force | Out-Null
 Get-ScheduledTask -TaskName 'QuizBackupPull' | Select-Object TaskName, State

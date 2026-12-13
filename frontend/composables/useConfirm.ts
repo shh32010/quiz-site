@@ -13,6 +13,8 @@ interface ConfirmState extends ConfirmOptions {
 export function useConfirm() {
   const state = useState<ConfirmState | null>('confirm_state', () => null)
   return (options: ConfirmOptions) => new Promise<boolean>((resolve) => {
+    // 并发调用覆盖前先关闭并取消上一个未决确认框，防止调用方 Promise 永久挂起
+    const prev = state.value
     state.value = {
       title: '请确认',
       confirmText: '确定',
@@ -21,6 +23,7 @@ export function useConfirm() {
       ...options,
       resolve,
     }
+    prev?.resolve(false)
   })
 }
 
